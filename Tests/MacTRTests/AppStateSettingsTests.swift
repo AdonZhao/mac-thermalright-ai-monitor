@@ -9,14 +9,17 @@ import Testing
 @MainActor
 func appStateLoadsSavedSettings() throws {
     try withThrowawayStore { store in
+        let customLayout = LayoutPreset.codexFocus.layout
         Preferences(store: store).save(
-            DisplaySettings(rotateDisplay: true, brightness: 8, refreshInterval: 1.0, night: .default))
+            DisplaySettings(rotateDisplay: true, brightness: 8, refreshInterval: 1.0,
+                            night: .default, layout: customLayout))
 
         let state = AppState(preferences: Preferences(store: store))
 
         #expect(state.rotateDisplay == true)
         #expect(state.brightness == 8)
         #expect(state.refreshInterval == 1.0)
+        #expect(state.layout == customLayout)
     }
 }
 
@@ -29,9 +32,11 @@ func applySettingsPersists() throws {
 
         state.rotateDisplay = true
         state.brightness = 8
+        state.layout = LayoutPreset.systemOnly.layout
         state.applySettings()
 
         #expect(prefs.load()
-            == DisplaySettings(rotateDisplay: true, brightness: 8, refreshInterval: 0.5, night: .default))
+            == DisplaySettings(rotateDisplay: true, brightness: 8, refreshInterval: 0.5,
+                               night: .default, layout: LayoutPreset.systemOnly.layout))
     }
 }

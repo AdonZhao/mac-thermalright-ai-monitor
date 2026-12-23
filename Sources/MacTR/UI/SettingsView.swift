@@ -1,6 +1,6 @@
 // SettingsView.swift — Settings window (SwiftUI)
 //
-// Tabs: General | Display | Device | About
+// Tabs: General | Layout | Display | Device | About
 
 import ServiceManagement
 import SwiftUI
@@ -13,6 +13,10 @@ struct SettingsView: View {
         TabView {
             Tab("General", systemImage: "gearshape") {
                 generalSettings
+            }
+
+            Tab("Layout", systemImage: "rectangle.split.3x1") {
+                layoutSettings
             }
 
             Tab("Display", systemImage: "display") {
@@ -28,7 +32,7 @@ struct SettingsView: View {
             }
         }
         .padding(.top, 12)
-        .frame(width: 480, height: 460)
+        .frame(width: 520, height: 540)
     }
 
     // MARK: - General Tab
@@ -60,6 +64,158 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+    }
+
+    // MARK: - Layout Tab
+
+    private var layoutSettings: some View {
+        let frames = state.layout.resolveFrames()
+        let availableKinds = PanelKind.allCases.filter { !state.layout.enabledKinds.contains($0) }
+        let atMax = state.layout.slots.count >= DashboardLayout.maxPanels
+
+        return Form {
+            Section("Preview (1920 × 480)") {
+                LayoutPreviewBar(frames: frames)
+            }
+
+            Section("Presets") {
+                HStack(spacing: 8) {
+                    ForEach(LayoutPreset.allCases) { preset in
+                        let isActive = state.layout.slots == preset.layout.slots
+                        Button(preset.displayName) {
+                            state.layout.slots = preset.layout.slots
+                            state.applySettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isActive ? .accentColor : nil)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("Panels (Left → Right)") {
+                ForEach(Array(state.layout.slots.enumerated()), id: \.element.id) { index, slot in
+                    slotRow(index: index, slot: slot)
+                }
+
+                if !availableKinds.isEmpty {
+                    HStack {
+                        Menu("Add Panel…") {
+                            ForEach(availableKinds) { kind in
+                                Button {
+                                    addSlot(kind)
+                                } label: {
+                                    Text(kind.displayName)
+                                }
+                            }
+                        }
+                        .disabled(atMax)
+                        .fixedSize()
+
+                        if atMax {
+                            Text("Maximum of \(DashboardLayout.maxPanels) panels reached")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("Mascots") {
+                Toggle("Show Mascots (Pikachu & Bongo Cat)", isOn: $state.layout.showMascots)
+                    .onChange(of: state.layout.showMascots) {
+                        state.applySettings()
+                    }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.horizontal)
+        .padding(.bottom)
+    }
+
+    private func slotRow(index: Int, slot: PanelSlot) -> some View {
+        let count = state.layout.slots.count
+        let cannotRemove = count <= 1
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(swiftUIColor(for: slot.kind))
+                .frame(width: 9, height: 9)
+
+            Text(slot.kind.displayName)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Picker("Width", selection: widthBinding(for: index)) {
+                ForEach(PanelWidth.allCases) { width in
+                    Text(width.label).tag(width)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 72)
+
+            Button {
+                moveSlot(from: index, to: index - 1)
+            } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(index == 0)
+
+            Button {
+                moveSlot(from: index, to: index + 1)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(index == count - 1)
+
+            Button {
+                removeSlot(at: index)
+            } label: {
+                Image(systemName: "minus.circle")
+                    .foregroundStyle(cannotRemove ? SwiftUI.Color.secondary : SwiftUI.Color.red)
+            }
+            .buttonStyle(.borderless)
+            .disabled(cannotRemove)
+        }
+    }
+
+    private func widthBinding(for index: Int) -> Binding<PanelWidth> {
+        Binding(
+            get: {
+                guard index < state.layout.slots.count else { return .compact }
+                return state.layout.slots[index].width
+            },
+            set: { newWidth in
+                guard index < state.layout.slots.count else { return }
+                state.layout.slots[index].width = newWidth
+                state.applySettings()
+            }
+        )
+    }
+
+    private func moveSlot(from source: Int, to destination: Int) {
+        guard state.layout.slots.indices.contains(source),
+              state.layout.slots.indices.contains(destination),
+              source != destination
+        else { return }
+        state.layout.slots.swapAt(source, destination)
+        state.applySettings()
+    }
+
+    private func removeSlot(at index: Int) {
+        guard state.layout.slots.count > 1,
+              state.layout.slots.indices.contains(index)
+        else { return }
+        state.layout.slots.remove(at: index)
+        state.applySettings()
+    }
+
+    private func addSlot(_ kind: PanelKind) {
+        guard state.layout.slots.count < DashboardLayout.maxPanels,
+              !state.layout.enabledKinds.contains(kind)
+        else { return }
+        state.layout.slots.append(PanelSlot(kind: kind, width: kind.defaultWidth))
+        state.applySettings()
     }
 
     // MARK: - Display Tab
@@ -245,5 +401,55 @@ struct SettingsView: View {
             get: { state.night.time(atMinuteOf: minute) },
             set: { state.night[keyPath: minute] = NightSchedule.minuteOfDay(of: $0) }
         )
+    }
+}
+
+private func swiftUIColor(for kind: PanelKind) -> SwiftUI.Color {
+    let rgb = kind.accentRGB
+    return SwiftUI.Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+}
+
+/// Proportional 4:1 preview strip mirroring the exact pixel widths resolved by
+/// `DashboardLayout.resolveFrames()`.
+private struct LayoutPreviewBar: View {
+    let frames: [PanelFrame]
+
+    var body: some View {
+        GeometryReader { geo in
+            let scaleX = geo.size.width / CGFloat(Layout.width)
+            let scaleY = geo.size.height / CGFloat(Layout.height)
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(SwiftUI.Color(red: 10/255, green: 12/255, blue: 20/255))
+
+                ForEach(frames, id: \.kind) { frame in
+                    let accent = swiftUIColor(for: frame.kind)
+                    ZStack(alignment: .top) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(SwiftUI.Color(red: 20/255, green: 23/255, blue: 34/255))
+                        Rectangle()
+                            .fill(accent)
+                            .frame(height: 2.5)
+                            .clipShape(RoundedRectangle(cornerRadius: 2))
+                        VStack(spacing: 1) {
+                            Text(frame.kind.shortName)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(accent)
+                                .lineLimit(1)
+                            Text("\(frame.w)px")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(width: max(1, CGFloat(frame.w) * scaleX),
+                           height: max(1, CGFloat(frame.h) * scaleY))
+                    .offset(x: CGFloat(frame.x) * scaleX,
+                            y: CGFloat(frame.y) * scaleY)
+                }
+            }
+        }
+        .frame(height: 86)
     }
 }

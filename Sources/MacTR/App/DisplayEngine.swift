@@ -121,6 +121,7 @@ final class DisplayEngine: @unchecked Sendable {
 
     func start(set: DisplaySet, settings: DisplaySettings) {
         shared.withLock { $0.currentSet = set; $0.settings = settings }
+        monitorRenderer.updateLayout(settings.layout)
 
         usbQueue.async { [weak self] in
             guard let self else { return }
@@ -157,8 +158,10 @@ final class DisplayEngine: @unchecked Sendable {
     func updateSettings(set: DisplaySet, settings: DisplaySettings) {
         log("[Engine] Settings updated: set=\(set.rawValue), "
             + "brightness=\(settings.brightness), interval=\(settings.refreshInterval), "
-            + "rotate=\(settings.rotateDisplay), blanking=\(settings.night.logDescription)")
+            + "rotate=\(settings.rotateDisplay), blanking=\(settings.night.logDescription), "
+            + "layout=\(settings.layout.validated().summary)")
         shared.withLock { $0.currentSet = set; $0.settings = settings }
+        monitorRenderer.updateLayout(settings.layout)
     }
 
     // MARK: - Private (all on usbQueue)

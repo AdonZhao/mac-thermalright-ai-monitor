@@ -1,59 +1,135 @@
-// MonitorRenderer.swift — System Monitor 3-panel dashboard
+// MonitorRenderer.swift — Composable multi-panel dashboard renderer
 //
-// Set 1: CPU | AI AGENTS (triple width) | MEMORY
-// The AGENTS panel shows each agent's current activity (top) and today's
-// token usage + quota (bottom), sourced from local session transcripts.
+// Renders any `DashboardLayout` into the 1920×480 frame using the two-layer
+// cache:
+//   staticBase    (opaque)      gradient + non-agent panel contents + agent frames
+//   columnsImage  (transparent) agent panel text/content (skipped if no agents)
+// Animated tints draw underneath `columnsImage`; mascots and the seconds clock
+// draw per-frame on top. Both `renderScene` (direct) and `composeLayeredFrame`
+// (cached) iterate `layout.resolveFrames()` in the same order so they stay
+// visually identical.
 
 import AppKit
 import CoreGraphics
 import Foundation
 
+// MARK: - Dashboard Snapshot
+
+struct DashboardSnapshot: Equatable, Sendable {
+    var cpu: CPUSnapshot?
+    var mem: MemorySnapshot?
+    var gpu: GPUSnapshot?
+    var disk: DiskSnapshot?
+    var diskIO: DiskIOSnapshot?
+    var net: NetworkSnapshot?
+    var battery: BatterySnapshot?
+    var temp: TemperatureSnapshot?
+    var sys: SystemSnapshot?
+    var agents: AgentsSnapshot
+    var netRxHistory: [Double]
+    var netTxHistory: [Double]
+    var diskReadHistory: [Double]
+    var diskWriteHistory: [Double]
+    var swapInHistory: [Double]
+    var swapOutHistory: [Double]
+
+    init(
+        cpu: CPUSnapshot? = nil,
+        mem: MemorySnapshot? = nil,
+        gpu: GPUSnapshot? = nil,
+        disk: DiskSnapshot? = nil,
+        diskIO: DiskIOSnapshot? = nil,
+        net: NetworkSnapshot? = nil,
+        battery: BatterySnapshot? = nil,
+        temp: TemperatureSnapshot? = nil,
+        sys: SystemSnapshot? = nil,
+        agents: AgentsSnapshot = AgentsSnapshot(claude: .empty, codex: .empty),
+        netRxHistory: [Double] = [],
+        netTxHistory: [Double] = [],
+        diskReadHistory: [Double] = [],
+        diskWriteHistory: [Double] = [],
+        swapInHistory: [Double] = [],
+        swapOutHistory: [Double] = []
+    ) {
+        self.cpu = cpu
+        self.mem = mem
+        self.gpu = gpu
+        self.disk = disk
+        self.diskIO = diskIO
+        self.net = net
+        self.battery = battery
+        self.temp = temp
+        self.sys = sys
+        self.agents = agents
+        self.netRxHistory = netRxHistory
+        self.netTxHistory = netTxHistory
+        self.diskReadHistory = diskReadHistory
+        self.diskWriteHistory = diskWriteHistory
+        self.swapInHistory = swapInHistory
+        self.swapOutHistory = swapOutHistory
+    }
+
+    static let emptyCPU = CPUSnapshot(perCore: [], total: 0, loadAvg: (0, 0, 0), pCoreCount: 0)
+    static let emptyMem = MemorySnapshot(
+        total: 0, active: 0, wired: 0, compressed: 0, available: 0,
+        swapUsed: 0, swapTotal: 0, swapInPerSec: 0, swapOutPerSec: 0,
+        swapAvailable: false, pressure: 1)
+    static let emptyGPU = GPUSnapshot(
+        name: "GPU", cores: 0, deviceUtil: 0, rendererUtil: 0,
+        tilerUtil: 0, memUsedMB: 0, memAllocMB: 0)
+    static let emptyDisk = DiskSnapshot(totalGB: 0, usedGB: 0, freeGB: 0)
+    static let emptyDiskIO = DiskIOSnapshot(readBytesPerSec: 0, writeBytesPerSec: 0)
+    static let emptyNet = NetworkSnapshot(rxBytesPerSec: 0, txBytesPerSec: 0)
+    static let emptyTemp = TemperatureSnapshot(cpuTemp: nil, gpuTemp: nil, thermalState: 0)
+}
+
+// MARK: - MonitorRenderer
+
 final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
     private let collector = SystemMetricsCollector()
     private let agentCollector = AgentUsageCollector()
-    private let textWrapper = TextWrapper()
+    let textWrapper = TextWrapper()
+
+    private static let historyLength = 30
 
     // Background metrics collection — decoupled from frame loop for consistent refresh
     private let metricsQueue = DispatchQueue(label: "com.thermalvision.metrics")
     private var metricsRunning = false
     private let lock = NSLock()
 
-    // Cached snapshots (written by metricsQueue, read by render thread)
-    private var _cpu: CPUSnapshot?
-    private var _mem: MemorySnapshot?
-    private var _temp: TemperatureSnapshot?
-    private var _agents: AgentsSnapshot?
-    private var _sys: SystemSnapshot?
+    // Active layout and cached snapshots (guarded by `lock`)
+    private var _layout: DashboardLayout = .default
+    private var needsImmediateSlowCollect = false
+    private var _snapshot = DashboardSnapshot()
 
     // Reusable CGContext — avoids allocating 3.6MB every 0.5s (prevents CG raster data leak)
     private var reusableCtx: CGContext?
 
     // MARK: Layer cache
-    //
-    // The data on screen changes every 0.5–2s (metrics ticks), but while a column
-    // animates the frame loop redraws at 15fps — so most frames repaint identical
-    // gauges, bars and text. The frame is therefore split into:
-    //   staticBase    (opaque)      gradient + panels + everything data-driven
-    //   columnsImage  (transparent) the two agent columns' text/content
-    // rebuilt only when the data changes. Each frame just blits base, paints the
-    // animated tints (they sit UNDER the column text, hence the separate columns
-    // layer), blits columns, then draws Pikachu / Bongo Cat / the clock on top.
-    // All guarded by renderMutex, like reusableCtx.
-    //
-    // The two layers invalidate independently: system metrics jitter every
-    // 0.5s and must not re-layout the agent text (the expensive part), and an
-    // agent update must not repaint the gauges. The columns key holds what the
-    // columns actually DISPLAY — time-derived values enter as their formatted
-    // strings, so a seconds tick that still reads "now" changes nothing.
+
     private struct StaticKey: Equatable {
-        let cpu: CPUSnapshot
-        let mem: MemorySnapshot
-        let temp: TemperatureSnapshot
+        let layout: DashboardLayout
+        let dayKey: String?
+        let cpu: CPUSnapshot?
+        let mem: MemorySnapshot?
+        let gpu: GPUSnapshot?
+        let disk: DiskSnapshot?
+        let diskIO: DiskIOSnapshot?
+        let net: NetworkSnapshot?
+        let battery: BatterySnapshot?
+        let temp: TemperatureSnapshot?
         let sys: SystemSnapshot?
+        let netRxHistory: [Double]?
+        let netTxHistory: [Double]?
+        let diskReadHistory: [Double]?
+        let diskWriteHistory: [Double]?
+        let swapInHistory: [Double]?
+        let swapOutHistory: [Double]?
     }
 
     private struct ColumnDisplayKey: Equatable {
+        let kind: AgentKind
         let available: Bool
         let project: String?
         let activity: String?
@@ -70,7 +146,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         let quotaPercent: Double?
         let quotaResetText: String?
 
-        init(_ u: AgentUsage) {
+        init(kind: AgentKind, usage u: AgentUsage) {
+            self.kind = kind
             available = u.available
             project = u.project
             activity = u.activity
@@ -90,8 +167,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     }
 
     private struct ColumnsKey: Equatable {
-        let claude: ColumnDisplayKey
-        let codex: ColumnDisplayKey
+        let agentFrames: [PanelFrame]
+        let columns: [ColumnDisplayKey]
     }
 
     private var staticCtx: CGContext?
@@ -104,10 +181,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     private(set) var staticLayerRebuilds = 0
     private(set) var columnsRebuilds = 0
 
-    // Shared date/clock formatting. DateFormatter creation is expensive and the
-    // animated pass used to build three per frame at 15fps for strings that
-    // change once a second (clock) or once a day (date). Locked because render()
-    // (USB queue) and renderScene() (main-thread preview) both format.
+    // Shared date/clock formatting. Locked because render() (USB queue) and
+    // renderScene() (main-thread preview) both format.
     private let formatterLock = NSLock()
     private var clockCache: (second: Int, string: String)?
     private let clockFormatter: DateFormatter = {
@@ -140,8 +215,14 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         return string
     }
 
-    // Test mode (--test-flash): force both columns into the flashing state until
-    // this deadline, to preview the alert visuals without waiting for a real event
+    func formattedDate(t: Double) -> (date: String, weekday: String) {
+        let date = Date(timeIntervalSince1970: t)
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return (dateFormatter.string(from: date), weekdayFormatter.string(from: date))
+    }
+
+    // Test mode (--test-flash): force visible agent columns into the flashing state
     private var testFlashUntil: Date?
 
     func enableTestFlash(seconds: TimeInterval) {
@@ -163,82 +244,187 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                    stepText: u.stepText)
     }
 
-    /// Start background metrics collection. Call before first render().
-    /// Primes all metrics synchronously, then starts async collection loop.
-    /// Safe to call multiple times — returns immediately if already running.
+    // MARK: - Layout Configuration
+
+    func updateLayout(_ layout: DashboardLayout) {
+        let valid = layout.validated()
+        lock.lock()
+        let changed = valid != _layout
+        _layout = valid
+        if changed {
+            needsImmediateSlowCollect = true
+        }
+        lock.unlock()
+    }
+
+    var currentLayout: DashboardLayout {
+        lock.lock()
+        defer { lock.unlock() }
+        return _layout
+    }
+
+    /// Exposed for tests verifying that hidden agents do not keep frame rate high.
+    func updateSnapshotForTesting(_ snapshot: DashboardSnapshot, layout: DashboardLayout) {
+        lock.lock()
+        _snapshot = snapshot
+        _layout = layout.validated()
+        lock.unlock()
+    }
+
+    // MARK: - Metrics Collection (on-demand per active layout)
+
     func startMetrics() {
         lock.lock()
         guard !metricsRunning else { lock.unlock(); return }
         metricsRunning = true
-        lock.unlock()
-        log("[Metrics] Starting collection...")
-        // First pass: prime CPU ticks (deltas will be zero)
-        let cpu0 = collector.collectCPU()
-        let mem = collector.collectMemory()
-        let temp = collector.collectTemperature()
-        let agents = agentCollector.collect()
-        let sys = collector.collectSystem()
-        lock.lock()
-        _cpu = cpu0; _mem = mem
-        _temp = temp; _agents = agents; _sys = sys
+        let layout = _layout
+        needsImmediateSlowCollect = false
         lock.unlock()
 
-        // Second pass: get real CPU deltas
-        Thread.sleep(forTimeInterval: 0.3)
-        let cpu1 = collector.collectCPU()
+        log("[Metrics] Starting collection for layout \(layout.summary)...")
+        let kinds = layout.enabledKinds
+
+        let cpu0 = kinds.contains(.cpu) ? collector.collectCPU() : nil
+        let mem = kinds.contains(.memory) ? collector.collectMemory() : nil
+        let gpu = kinds.contains(.gpu) ? collector.collectGPU() : nil
+        let net0 = kinds.contains(.network) ? collector.collectNetwork() : nil
+        let diskIO0 = kinds.contains(.disk) ? collector.collectDiskIO() : nil
+        let disk = kinds.contains(.disk) ? collector.collectDisk() : nil
+        let battery = kinds.contains(.clock) ? collector.collectBattery() : nil
+        let temp = (kinds.contains(.cpu) || kinds.contains(.gpu)) ? collector.collectTemperature() : nil
+        let sys = (kinds.contains(.memory) || kinds.contains(.clock)) ? collector.collectSystem() : nil
+        let agents = layout.enabledAgents.isEmpty
+            ? AgentsSnapshot(claude: .empty, codex: .empty)
+            : agentCollector.collect(enabled: layout.enabledAgents)
+
         lock.lock()
-        _cpu = cpu1
+        _snapshot = DashboardSnapshot(
+            cpu: cpu0, mem: mem, gpu: gpu, disk: disk, diskIO: diskIO0,
+            net: net0, battery: battery, temp: temp, sys: sys, agents: agents)
         lock.unlock()
 
-        // Start async collection loop
+        // Second pass for delta-based metrics (CPU / Network / DiskIO)
+        if kinds.contains(.cpu) || kinds.contains(.network) || kinds.contains(.disk) {
+            Thread.sleep(forTimeInterval: 0.3)
+            let cpu1 = kinds.contains(.cpu) ? collector.collectCPU() : nil
+            let net1 = kinds.contains(.network) ? collector.collectNetwork() : nil
+            let diskIO1 = kinds.contains(.disk) ? collector.collectDiskIO() : nil
+            lock.lock()
+            if let cpu1 { _snapshot.cpu = cpu1 }
+            if let net1 {
+                _snapshot.net = net1
+                appendHistory(&_snapshot.netRxHistory, net1.rxBytesPerSec)
+                appendHistory(&_snapshot.netTxHistory, net1.txBytesPerSec)
+            }
+            if let diskIO1 {
+                _snapshot.diskIO = diskIO1
+                appendHistory(&_snapshot.diskReadHistory, diskIO1.readBytesPerSec)
+                appendHistory(&_snapshot.diskWriteHistory, diskIO1.writeBytesPerSec)
+            }
+            lock.unlock()
+        }
+
         metricsQueue.async { [weak self] in self?.metricsLoop() }
     }
 
     func stopMetrics() {
         log("[Metrics] Stopping collection")
+        lock.lock()
         metricsRunning = false
+        lock.unlock()
     }
 
-    /// True when a column has a live animation (breathing while working, or the
-    /// done/waiting blink) — the frame loop uses this to raise the LCD frame rate
-    /// only while something is actually moving, and idle low otherwise.
+    /// True only when an *enabled* element needs smooth animation:
+    ///   - Pikachu crackling under heavy CPU (when CPU & mascots are enabled)
+    ///   - Any enabled agent working or flashing attention
     func wantsHighFrameRate() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        // Heavy CPU → Pikachu crackles with electricity, worth animating smoothly
-        if let c = _cpu, c.total > 55 { return true }
-        guard let a = _agents else { return false }
-        return a.claude.isWorking || a.claude.needsAttention
-            || a.codex.isWorking || a.codex.needsAttention
+        lock.lock()
+        let layout = _layout
+        let cpuTotal = _snapshot.cpu?.total ?? 0
+        let agents = _snapshot.agents
+        lock.unlock()
+
+        let kinds = layout.enabledKinds
+        if kinds.contains(.cpu), layout.showMascots, cpuTotal > 55 {
+            return true
+        }
+        return layout.enabledAgents.contains { kind in
+            let u = agents[kind]
+            return u.isWorking || u.needsAttention
+        }
     }
 
     private func metricsLoop() {
         log("[Metrics] Loop started on metricsQueue")
         var slowTick = 0
-        while metricsRunning {
-            // This loop is a single never-returning GCD work item, so its implicit
-            // autorelease pool is never drained. Everything autoreleased below —
-            // JSONSerialization's NSDictionary/CFString graphs, attributesOfItem
-            // dictionaries, FileHandle's NSData buffers — would accumulate for the
-            // life of the process (~2GB/hour). Drain it every tick.
-            autoreleasepool {
-                // Fast metrics every tick
-                let cpu = collector.collectCPU()
-                let mem = collector.collectMemory()
-                lock.lock()
-                _cpu = cpu; _mem = mem
-                lock.unlock()
+        while true {
+            lock.lock()
+            let running = metricsRunning
+            let layout = _layout
+            let forceSlow = needsImmediateSlowCollect
+            needsImmediateSlowCollect = false
+            lock.unlock()
+            guard running else { break }
 
-                // Slow metrics every 4th tick (~2s)
-                slowTick += 1
-                if slowTick >= 4 {
-                    let temp = collector.collectTemperature()
-                    let agents = agentCollector.collect()
-                    let sys = collector.collectSystem()
-                    lock.lock()
-                    _temp = temp; _agents = agents; _sys = sys
-                    lock.unlock()
-                    slowTick = 0
+            let kinds = layout.enabledKinds
+            let runSlow = forceSlow || slowTick >= 4
+            if runSlow { slowTick = 0 } else { slowTick += 1 }
+
+            autoreleasepool {
+                let cpu = kinds.contains(.cpu) ? collector.collectCPU() : nil
+                let mem = kinds.contains(.memory) ? collector.collectMemory() : nil
+                let gpu = kinds.contains(.gpu) ? collector.collectGPU() : nil
+                let net = kinds.contains(.network) ? collector.collectNetwork() : nil
+                let diskIO = kinds.contains(.disk) ? collector.collectDiskIO() : nil
+
+                var temp: TemperatureSnapshot?
+                var disk: DiskSnapshot?
+                var battery: BatterySnapshot?
+                var sys: SystemSnapshot?
+                var agents: AgentsSnapshot?
+
+                if runSlow {
+                    if kinds.contains(.cpu) || kinds.contains(.gpu) {
+                        temp = collector.collectTemperature()
+                    }
+                    if kinds.contains(.disk) {
+                        disk = collector.collectDisk()
+                    }
+                    if kinds.contains(.clock) {
+                        battery = collector.collectBattery()
+                    }
+                    if kinds.contains(.memory) || kinds.contains(.clock) {
+                        sys = collector.collectSystem()
+                    }
+                    if !layout.enabledAgents.isEmpty {
+                        agents = agentCollector.collect(enabled: layout.enabledAgents)
+                    }
                 }
+
+                lock.lock()
+                if let cpu { _snapshot.cpu = cpu }
+                if let mem {
+                    _snapshot.mem = mem
+                    appendHistory(&_snapshot.swapInHistory, mem.swapInPerSec)
+                    appendHistory(&_snapshot.swapOutHistory, mem.swapOutPerSec)
+                }
+                if let gpu { _snapshot.gpu = gpu }
+                if let net {
+                    _snapshot.net = net
+                    appendHistory(&_snapshot.netRxHistory, net.rxBytesPerSec)
+                    appendHistory(&_snapshot.netTxHistory, net.txBytesPerSec)
+                }
+                if let diskIO {
+                    _snapshot.diskIO = diskIO
+                    appendHistory(&_snapshot.diskReadHistory, diskIO.readBytesPerSec)
+                    appendHistory(&_snapshot.diskWriteHistory, diskIO.writeBytesPerSec)
+                }
+                if let temp { _snapshot.temp = temp }
+                if let disk { _snapshot.disk = disk }
+                if let battery { _snapshot.battery = battery }
+                if let sys { _snapshot.sys = sys }
+                if let agents { _snapshot.agents = agents }
+                lock.unlock()
             }
 
             Thread.sleep(forTimeInterval: 0.5)
@@ -246,29 +432,42 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         log("[Metrics] Loop exited (metricsRunning=false)")
     }
 
-    // Demo mode: drive the display with polished fake data (for screenshots / photos
-    // and open-source showcase). Set before render(); the frame loop keeps its normal
-    // memory-safe path (reusable context + autoreleasepool) and animations stay live.
+    private func appendHistory(_ array: inout [Double], _ value: Double) {
+        array.append(value)
+        if array.count > Self.historyLength {
+            array.removeFirst(array.count - Self.historyLength)
+        }
+    }
+
+    // MARK: - Demo Mode
+
     var demoMode = false
 
-    /// Deterministic showcase data. CPU cores gently wave over time so the demo looks
-    /// alive on the LCD; everything else is fixed so it reads clearly in a photo.
-    private func demoData() -> (CPUSnapshot, MemorySnapshot, TemperatureSnapshot,
-                                SystemSnapshot, AgentsSnapshot) {
+    private func demoSnapshot(coreCount: Int = 10) -> DashboardSnapshot {
         let tt = Date().timeIntervalSince1970
-        let cores: [Double] = (0..<10).map { i in
+        let n = max(1, coreCount)
+        let cores: [Double] = (0..<n).map { i in
             let wave: Double = sin(tt * 1.3 + Double(i) * 0.9)
             return 25.0 + 55.0 * (0.5 + 0.5 * wave)
         }
-        let total: Double = cores.reduce(0.0, +) / 10.0
+        let total: Double = cores.reduce(0.0, +) / Double(n)
+        let pCores = max(1, Int(Double(n) * 0.8))
         let cpu = CPUSnapshot(perCore: cores, total: total,
-                              loadAvg: (3.5, 4.2, 3.8), pCoreCount: 8)
+                              loadAvg: (3.5, 4.2, 3.8), pCoreCount: pCores)
         let gb: UInt64 = 1024 * 1024 * 1024
         let mem = MemorySnapshot(
             total: 32 * gb, active: 9 * gb, wired: 3 * gb,
             compressed: 2 * gb, available: 18 * gb,
             swapUsed: 512 * 1024 * 1024, swapTotal: 4 * gb,
-            swapInPerSec: 0, swapOutPerSec: 0, swapAvailable: true, pressure: 1)
+            swapInPerSec: 120_000, swapOutPerSec: 45_000, swapAvailable: true, pressure: 1)
+        let gpu = GPUSnapshot(
+            name: "Apple M4 Pro (G16, 20 cores)", cores: 20,
+            deviceUtil: 42, rendererUtil: 38, tilerUtil: 21,
+            memUsedMB: 2150, memAllocMB: 8192)
+        let disk = DiskSnapshot(totalGB: 1000, usedGB: 542, freeGB: 458)
+        let diskIO = DiskIOSnapshot(readBytesPerSec: 84_500_000, writeBytesPerSec: 23_200_000)
+        let net = NetworkSnapshot(rxBytesPerSec: 14_800_000, txBytesPerSec: 2_350_000)
+        let battery = BatterySnapshot(percent: 87, isCharging: true, isPresent: true)
         let temp = TemperatureSnapshot(cpuTemp: 52, gpuTemp: 45, thermalState: 0)
         let sys = SystemSnapshot(uptimeSeconds: 27 * 3600 + 3 * 60, processCount: 612)
         let agents = AgentsSnapshot(
@@ -284,6 +483,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                                | Renderer | 表格化排版 |
                                """,
                                isWorking: true,
+                               model: "claude-sonnet-4-5",
                                stepCurrent: 3, stepTotal: 4,
                                stepText: "渲染 Claude 消息表格"),
             codex: AgentUsage(available: true,
@@ -302,14 +502,39 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                               quotaUsedPercent: 57,
                               quotaResetsAt: Date().addingTimeInterval(3600 * 24 * 6),
                               isWorking: true,
+                              model: "gpt-5.6-sol",
                               stepCurrent: 4, stepTotal: 6,
                               stepText: "部署到预发环境并跑冒烟测试"))
-        return (cpu, mem, temp, sys, agents)
+
+        let rxHist = (0..<Self.historyLength).map { i in
+            (6.0 + 9.0 * abs(sin(Double(i) * 0.45 + tt))) * 1_000_000
+        }
+        let txHist = (0..<Self.historyLength).map { i in
+            (1.2 + 3.2 * abs(cos(Double(i) * 0.35 + tt))) * 1_000_000
+        }
+        let readHist = (0..<Self.historyLength).map { i in
+            (30.0 + 80.0 * abs(sin(Double(i) * 0.5))) * 1_000_000
+        }
+        let writeHist = (0..<Self.historyLength).map { i in
+            (10.0 + 40.0 * abs(cos(Double(i) * 0.4))) * 1_000_000
+        }
+        let swapInHist = (0..<Self.historyLength).map { i in
+            (40.0 + 140.0 * abs(sin(Double(i) * 0.3))) * 1_000
+        }
+        let swapOutHist = (0..<Self.historyLength).map { i in
+            (20.0 + 80.0 * abs(cos(Double(i) * 0.35))) * 1_000
+        }
+
+        return DashboardSnapshot(
+            cpu: cpu, mem: mem, gpu: gpu, disk: disk, diskIO: diskIO,
+            net: net, battery: battery, temp: temp, sys: sys, agents: agents,
+            netRxHistory: rxHist, netTxHistory: txHist,
+            diskReadHistory: readHist, diskWriteHistory: writeHist,
+            swapInHistory: swapInHist, swapOutHistory: swapOutHist)
     }
 
-    /// Render one demo frame with the showcase data (for --snapshot).
-    func renderSimulated(coreCount: Int) -> CGImage? {
-        let (cpu, mem, temp, sys, agents) = demoData()
+    func renderSimulated(coreCount: Int, layout: DashboardLayout = .default) -> CGImage? {
+        let snapshot = demoSnapshot(coreCount: coreCount)
         let w = Layout.width, h = Layout.height
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
@@ -317,72 +542,205 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
-        renderScene(ctx, cpu: cpu, mem: mem, temp: temp, sys: sys,
-                    agents: agents, t: Date().timeIntervalSince1970)
+        renderScene(ctx, snapshot: snapshot, layout: layout.validated(),
+                    t: Date().timeIntervalSince1970)
         return ctx.makeImage()
     }
 
-    // MARK: - Scene composition
+    // MARK: - Scene Composition
 
-    /// Draw the whole dashboard directly into `ctx` — no caching. One-shot paths
-    /// (simulated preview) use this; it is also the reference the layered path is
-    /// tested against, so the two must stay visually identical.
-    func renderScene(_ ctx: CGContext, cpu: CPUSnapshot, mem: MemorySnapshot,
-                     temp: TemperatureSnapshot, sys: SystemSnapshot?,
-                     agents: AgentsSnapshot, t: Double) {
-        let agentsBusy = agents.claude.isWorking || agents.claude.needsAttention
-            || agents.codex.isWorking || agents.codex.needsAttention
-        Draw.gradientBackground(ctx)
-        renderCPUStatic(ctx, cpu: cpu, temp: temp)
-        renderCPUAnimated(ctx, cpuTotal: cpu.total, agentsBusy: agentsBusy, t: t)
-        renderAgentsFrame(ctx)
-        renderColumnTint(ctx, x: AgentsLayout.claudeX, w: AgentsLayout.colW,
-                         py: Layout.panelY, name: "CLAUDE", accent: Color.claude,
-                         usage: agents.claude, t: t)
-        renderColumnContent(ctx, x: AgentsLayout.claudeX, w: AgentsLayout.colW,
-                            py: Layout.panelY, name: "CLAUDE", accent: Color.claude,
-                            usage: agents.claude)
-        renderColumnTint(ctx, x: AgentsLayout.codexX, w: AgentsLayout.colW,
-                         py: Layout.panelY, name: "CODEX", accent: Color.cyan,
-                         usage: agents.codex, t: t)
-        renderColumnContent(ctx, x: AgentsLayout.codexX, w: AgentsLayout.colW,
-                            py: Layout.panelY, name: "CODEX", accent: Color.cyan,
-                            usage: agents.codex)
-        renderMemoryStatic(ctx, mem: mem, sys: sys, t: t)
-        renderMemoryAnimated(ctx, agentsBusy: agentsBusy, t: t)
+    private func makeStaticKey(layout: DashboardLayout, snapshot: DashboardSnapshot,
+                               t: Double) -> StaticKey {
+        let kinds = layout.enabledKinds
+        let needsDate = kinds.contains(.memory) || kinds.contains(.clock)
+        let dayKey = needsDate ? formattedDate(t: t).date : nil
+        return StaticKey(
+            layout: layout,
+            dayKey: dayKey,
+            cpu: kinds.contains(.cpu) ? (snapshot.cpu ?? DashboardSnapshot.emptyCPU) : nil,
+            mem: kinds.contains(.memory) ? (snapshot.mem ?? DashboardSnapshot.emptyMem) : nil,
+            gpu: kinds.contains(.gpu) ? (snapshot.gpu ?? DashboardSnapshot.emptyGPU) : nil,
+            disk: kinds.contains(.disk) ? (snapshot.disk ?? DashboardSnapshot.emptyDisk) : nil,
+            diskIO: kinds.contains(.disk) ? (snapshot.diskIO ?? DashboardSnapshot.emptyDiskIO) : nil,
+            net: kinds.contains(.network) ? (snapshot.net ?? DashboardSnapshot.emptyNet) : nil,
+            battery: kinds.contains(.clock) ? snapshot.battery : nil,
+            temp: (kinds.contains(.cpu) || kinds.contains(.gpu))
+                ? (snapshot.temp ?? DashboardSnapshot.emptyTemp) : nil,
+            sys: (kinds.contains(.memory) || kinds.contains(.clock)) ? snapshot.sys : nil,
+            netRxHistory: kinds.contains(.network) ? snapshot.netRxHistory : nil,
+            netTxHistory: kinds.contains(.network) ? snapshot.netTxHistory : nil,
+            diskReadHistory: kinds.contains(.disk) ? snapshot.diskReadHistory : nil,
+            diskWriteHistory: kinds.contains(.disk) ? snapshot.diskWriteHistory : nil,
+            swapInHistory: (kinds.contains(.memory) && kinds.contains(.clock))
+                ? snapshot.swapInHistory : nil,
+            swapOutHistory: (kinds.contains(.memory) && kinds.contains(.clock))
+                ? snapshot.swapOutHistory : nil)
     }
 
-    /// Draw the dashboard into `ctx` via the cached layers, rebuilding them only
-    /// when the data changed. Callers must serialize (render() holds renderMutex).
-    func composeLayeredFrame(_ ctx: CGContext, cpu: CPUSnapshot, mem: MemorySnapshot,
-                             temp: TemperatureSnapshot, sys: SystemSnapshot?,
-                             agents: AgentsSnapshot, t: Double) {
-        let staticKey = StaticKey(cpu: cpu, mem: mem, temp: temp, sys: sys)
-        if staticKey != cachedStaticKey || staticBase == nil {
-            rebuildStaticBase(key: staticKey, t: t)
+    private func isAgentsBusy(layout: DashboardLayout, agents: AgentsSnapshot) -> Bool {
+        layout.enabledAgents.contains { kind in
+            let u = agents[kind]
+            return u.isWorking || u.needsAttention
         }
-        let columnsKey = ColumnsKey(claude: ColumnDisplayKey(agents.claude),
-                                    codex: ColumnDisplayKey(agents.codex))
-        if columnsKey != cachedColumnsKey || columnsImage == nil {
-            rebuildColumns(agents: agents, key: columnsKey)
+    }
+
+    /// Draw the entire dashboard directly without caching. Used by one-shot
+    /// paths and as the reference `composeLayeredFrame` is tested against.
+    func renderScene(_ ctx: CGContext, snapshot: DashboardSnapshot,
+                     layout: DashboardLayout, t: Double) {
+        let valid = layout.validated()
+        let frames = valid.resolveFrames()
+        let hasSeparateClock = valid.enabledKinds.contains(.clock)
+        let agentsBusy = isAgentsBusy(layout: valid, agents: snapshot.agents)
+
+        Draw.gradientBackground(ctx)
+
+        // 1. Static panels + agent panel frames
+        for frame in frames {
+            drawStaticPanel(ctx, frame: frame, snapshot: snapshot,
+                            hasSeparateClock: hasSeparateClock, t: t)
         }
 
-        let agentsBusy = agents.claude.isWorking || agents.claude.needsAttention
-            || agents.codex.isWorking || agents.codex.needsAttention
+        // 2. Agent tints (under content)
+        for frame in frames {
+            if let agentKind = frame.kind.agentKind {
+                renderAgentPanelTint(ctx, frame: frame, kind: agentKind,
+                                     usage: snapshot.agents[agentKind], t: t)
+            }
+        }
+
+        // 3. Agent contents
+        for frame in frames {
+            if let agentKind = frame.kind.agentKind {
+                renderAgentPanelContent(ctx, frame: frame, kind: agentKind,
+                                        usage: snapshot.agents[agentKind])
+            }
+        }
+
+        // 4. Animated overlays (mascots + clock)
+        for frame in frames {
+            drawAnimatedPanel(ctx, frame: frame, snapshot: snapshot,
+                              agentsBusy: agentsBusy, hasSeparateClock: hasSeparateClock,
+                              showMascots: valid.showMascots, t: t)
+        }
+    }
+
+    /// Draw the dashboard into `ctx` via the two cached layers, rebuilding only
+    /// what changed. Callers must serialize (`render()` holds `renderMutex`).
+    func composeLayeredFrame(_ ctx: CGContext, snapshot: DashboardSnapshot,
+                             layout: DashboardLayout, t: Double) {
+        let valid = layout.validated()
+        let frames = valid.resolveFrames()
+        let agentFrames = frames.filter { $0.kind.isAgent }
+        let hasSeparateClock = valid.enabledKinds.contains(.clock)
+        let agentsBusy = isAgentsBusy(layout: valid, agents: snapshot.agents)
+
+        let staticKey = makeStaticKey(layout: valid, snapshot: snapshot, t: t)
+        if staticKey != cachedStaticKey || staticBase == nil {
+            rebuildStaticBase(frames: frames, snapshot: snapshot,
+                              hasSeparateClock: hasSeparateClock, key: staticKey, t: t)
+        }
 
         if let base = staticBase { blitFullFrame(ctx, base) }
-        renderColumnTint(ctx, x: AgentsLayout.claudeX, w: AgentsLayout.colW,
-                         py: Layout.panelY, name: "CLAUDE", accent: Color.claude,
-                         usage: agents.claude, t: t)
-        renderColumnTint(ctx, x: AgentsLayout.codexX, w: AgentsLayout.colW,
-                         py: Layout.panelY, name: "CODEX", accent: Color.cyan,
-                         usage: agents.codex, t: t)
-        if let cols = columnsImage { blitFullFrame(ctx, cols) }
-        renderCPUAnimated(ctx, cpuTotal: cpu.total, agentsBusy: agentsBusy, t: t)
-        renderMemoryAnimated(ctx, agentsBusy: agentsBusy, t: t)
+
+        if !agentFrames.isEmpty {
+            let columnsKey = ColumnsKey(
+                agentFrames: agentFrames,
+                columns: agentFrames.compactMap { frame in
+                    frame.kind.agentKind.map {
+                        ColumnDisplayKey(kind: $0, usage: snapshot.agents[$0])
+                    }
+                })
+            if columnsKey != cachedColumnsKey || columnsImage == nil {
+                rebuildColumns(agentFrames: agentFrames, agents: snapshot.agents, key: columnsKey)
+            }
+
+            for frame in agentFrames {
+                if let agentKind = frame.kind.agentKind {
+                    renderAgentPanelTint(ctx, frame: frame, kind: agentKind,
+                                         usage: snapshot.agents[agentKind], t: t)
+                }
+            }
+
+            if let cols = columnsImage { blitFullFrame(ctx, cols) }
+        }
+
+        for frame in frames {
+            drawAnimatedPanel(ctx, frame: frame, snapshot: snapshot,
+                              agentsBusy: agentsBusy, hasSeparateClock: hasSeparateClock,
+                              showMascots: valid.showMascots, t: t)
+        }
     }
 
-    private func rebuildStaticBase(key: StaticKey, t: Double) {
+    private func drawStaticPanel(_ ctx: CGContext, frame: PanelFrame,
+                                 snapshot: DashboardSnapshot,
+                                 hasSeparateClock: Bool, t: Double) {
+        switch frame.kind {
+        case .cpu:
+            renderCPUPanelStatic(ctx, frame: frame,
+                                 cpu: snapshot.cpu ?? DashboardSnapshot.emptyCPU,
+                                 temp: snapshot.temp ?? DashboardSnapshot.emptyTemp)
+        case .memory:
+            renderMemoryPanelStatic(ctx, frame: frame,
+                                    mem: snapshot.mem ?? DashboardSnapshot.emptyMem,
+                                    sys: snapshot.sys,
+                                    hasSeparateClock: hasSeparateClock,
+                                    swapInHistory: snapshot.swapInHistory,
+                                    swapOutHistory: snapshot.swapOutHistory,
+                                    t: t)
+        case .gpu:
+            renderGPUPanelStatic(ctx, frame: frame,
+                                 gpu: snapshot.gpu ?? DashboardSnapshot.emptyGPU,
+                                 temp: snapshot.temp ?? DashboardSnapshot.emptyTemp)
+        case .network:
+            renderNetworkPanelStatic(ctx, frame: frame,
+                                     net: snapshot.net ?? DashboardSnapshot.emptyNet,
+                                     rxHistory: snapshot.netRxHistory,
+                                     txHistory: snapshot.netTxHistory)
+        case .disk:
+            renderDiskPanelStatic(ctx, frame: frame,
+                                  disk: snapshot.disk ?? DashboardSnapshot.emptyDisk,
+                                  diskIO: snapshot.diskIO ?? DashboardSnapshot.emptyDiskIO,
+                                  readHistory: snapshot.diskReadHistory,
+                                  writeHistory: snapshot.diskWriteHistory)
+        case .clock:
+            renderClockPanelStatic(ctx, frame: frame,
+                                   sys: snapshot.sys,
+                                   battery: snapshot.battery,
+                                   t: t)
+        case .claude:
+            renderAgentPanelFrame(ctx, frame: frame, kind: .claude)
+        case .codex:
+            renderAgentPanelFrame(ctx, frame: frame, kind: .codex)
+        }
+    }
+
+    private func drawAnimatedPanel(_ ctx: CGContext, frame: PanelFrame,
+                                   snapshot: DashboardSnapshot,
+                                   agentsBusy: Bool, hasSeparateClock: Bool,
+                                   showMascots: Bool, t: Double) {
+        switch frame.kind {
+        case .cpu:
+            renderCPUPanelAnimated(ctx, frame: frame,
+                                   cpuTotal: snapshot.cpu?.total ?? 0,
+                                   agentsBusy: agentsBusy,
+                                   showMascot: showMascots, t: t)
+        case .memory:
+            renderMemoryPanelAnimated(ctx, frame: frame,
+                                      agentsBusy: agentsBusy,
+                                      hasSeparateClock: hasSeparateClock,
+                                      showMascot: showMascots, t: t)
+        case .clock:
+            renderClockPanelAnimated(ctx, frame: frame,
+                                     agentsBusy: agentsBusy,
+                                     showMascot: showMascots, t: t)
+        default:
+            break
+        }
+    }
+
+    private func rebuildStaticBase(frames: [PanelFrame], snapshot: DashboardSnapshot,
+                                   hasSeparateClock: Bool, key: StaticKey, t: Double) {
         if staticCtx == nil { staticCtx = Self.makeLayerContext() }
         guard let sctx = staticCtx else { return }
 
@@ -390,9 +748,10 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         sctx.translateBy(x: 0, y: CGFloat(Layout.height))
         sctx.scaleBy(x: 1, y: -1)
         Draw.gradientBackground(sctx)
-        renderCPUStatic(sctx, cpu: key.cpu, temp: key.temp)
-        renderAgentsFrame(sctx)
-        renderMemoryStatic(sctx, mem: key.mem, sys: key.sys, t: t)
+        for frame in frames {
+            drawStaticPanel(sctx, frame: frame, snapshot: snapshot,
+                            hasSeparateClock: hasSeparateClock, t: t)
+        }
         staticBase = sctx.makeImage()
         sctx.restoreGState()
 
@@ -400,21 +759,21 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         staticLayerRebuilds += 1
     }
 
-    private func rebuildColumns(agents: AgentsSnapshot, key: ColumnsKey) {
+    private func rebuildColumns(agentFrames: [PanelFrame], agents: AgentsSnapshot,
+                                key: ColumnsKey) {
         if columnsCtx == nil { columnsCtx = Self.makeLayerContext() }
         guard let cctx = columnsCtx else { return }
 
-        // Transparent layer: clear in identity coords, then draw flipped
         cctx.clear(CGRect(x: 0, y: 0, width: Layout.width, height: Layout.height))
         cctx.saveGState()
         cctx.translateBy(x: 0, y: CGFloat(Layout.height))
         cctx.scaleBy(x: 1, y: -1)
-        renderColumnContent(cctx, x: AgentsLayout.claudeX, w: AgentsLayout.colW,
-                            py: Layout.panelY, name: "CLAUDE", accent: Color.claude,
-                            usage: agents.claude)
-        renderColumnContent(cctx, x: AgentsLayout.codexX, w: AgentsLayout.colW,
-                            py: Layout.panelY, name: "CODEX", accent: Color.cyan,
-                            usage: agents.codex)
+        for frame in agentFrames {
+            if let agentKind = frame.kind.agentKind {
+                renderAgentPanelContent(cctx, frame: frame, kind: agentKind,
+                                        usage: agents[agentKind])
+            }
+        }
         columnsImage = cctx.makeImage()
         cctx.restoreGState()
 
@@ -429,7 +788,6 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
-    /// Draw a full-frame image into the flipped context without mirroring it.
     private func blitFullFrame(_ ctx: CGContext, _ image: CGImage) {
         ctx.saveGState()
         ctx.scaleBy(x: 1, y: -1)
@@ -438,38 +796,40 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         ctx.restoreGState()
     }
 
-    // Serializes render() callers — the USB frame loop and the on-Mac preview
-    // window can both render around a connect/disconnect transition, and they
-    // share reusableCtx + sparkline history
+    // Serializes render() callers
     private let renderMutex = NSLock()
 
     func render() -> CGImage? {
         renderMutex.lock()
         defer { renderMutex.unlock() }
 
-        let cpu: CPUSnapshot, mem: MemorySnapshot, temp: TemperatureSnapshot
-        let sys: SystemSnapshot?
-        var agents: AgentsSnapshot
+        let layout: DashboardLayout
+        var snapshot: DashboardSnapshot
         if demoMode {
-            (cpu, mem, temp, sys, agents) = demoData()
-        } else {
-            // Read cached metrics (never blocks — uses latest available values)
             lock.lock()
-            guard let c = _cpu, let m = _mem, let tp = _temp, let a = _agents else {
-                lock.unlock(); return nil
-            }
-            cpu = c; mem = m; temp = tp; agents = a; sys = _sys
+            layout = _layout
             lock.unlock()
+            snapshot = demoSnapshot()
+        } else {
+            lock.lock()
+            layout = _layout
+            snapshot = _snapshot
+            lock.unlock()
+
+            // Wait until the first prime has completed when starting fresh
+            let kinds = layout.enabledKinds
+            let hasAny = (!kinds.contains(.cpu) || snapshot.cpu != nil)
+                && (!kinds.contains(.memory) || snapshot.mem != nil)
+            if !hasAny { return nil }
         }
 
         if let until = testFlashUntil, Date() < until {
-            agents = AgentsSnapshot(claude: withAttention(agents.claude),
-                                    codex: withAttention(agents.codex))
+            snapshot.agents = AgentsSnapshot(
+                claude: withAttention(snapshot.agents.claude),
+                codex: withAttention(snapshot.agents.codex))
         }
 
-        // Reuse CGContext to prevent CG raster data memory growth
-        let w = Layout.width
-        let h = Layout.height
+        let w = Layout.width, h = Layout.height
         if reusableCtx == nil {
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             reusableCtx = CGContext(
@@ -480,771 +840,15 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         }
         guard let ctx = reusableCtx else { return nil }
 
-        // Reset transform and clear for new frame
         ctx.saveGState()
         ctx.translateBy(x: 0, y: CGFloat(h))
         ctx.scaleBy(x: 1, y: -1)
 
-        composeLayeredFrame(ctx, cpu: cpu, mem: mem, temp: temp, sys: sys,
-                            agents: agents, t: Date().timeIntervalSince1970)
+        composeLayeredFrame(ctx, snapshot: snapshot, layout: layout,
+                            t: Date().timeIntervalSince1970)
 
         let image = ctx.makeImage()
         ctx.restoreGState()
         return image
     }
-
-    /// Model id → a compact label that fits the header.
-    ///   claude-opus-5              → Opus 5
-    ///   claude-haiku-4-5-20251001  → Haiku 4.5
-    ///   bapi_codex/gpt-5.6-sol     → GPT-5.6-sol
-    /// Anything unrecognised falls through as-is (minus the provider prefix), so a
-    /// new model shows up as its raw id rather than disappearing.
-    private func shortModel(_ id: String) -> String {
-        // Strip a provider prefix like "bapi_codex/"
-        let bare = id.contains("/") ? String(id.split(separator: "/").last!) : id
-
-        if bare.hasPrefix("claude-") {
-            var parts = bare.dropFirst("claude-".count).split(separator: "-").map(String.init)
-            // Drop a trailing yyyymmdd snapshot stamp
-            if let last = parts.last, last.count == 8, Int(last) != nil { parts.removeLast() }
-            guard let family = parts.first else { return bare }
-            let version = parts.dropFirst().joined(separator: ".")
-            let name = family.prefix(1).uppercased() + family.dropFirst()
-            return version.isEmpty ? name : "\(name) \(version)"
-        }
-        if bare.hasPrefix("gpt-") { return "GPT-" + bare.dropFirst(4) }
-        return bare
-    }
-
-    /// Claude Code's `waitingFor` reason → a short label matching the panel's
-    /// other Chinese captions. Unknown reasons pass through as-is.
-    private func waitingLabel(_ reason: String) -> String {
-        switch reason {
-        case "permission prompt": return "待授权"
-        case "input needed":      return "待输入"
-        case "dialog open":       return "待确认"
-        case "sandbox request":   return "沙箱授权"
-        case "worker request":    return "子进程请求"
-        default:                  return reason
-        }
-    }
-
-    // MARK: - CPU Panel
-
-    private func renderCPUStatic(_ ctx: CGContext, cpu: CPUSnapshot, temp: TemperatureSnapshot) {
-        let x = Layout.panelX(0)
-        let pw = Layout.panelWidth
-        let py = Layout.panelY
-        let ph = Layout.panelHeight
-
-        Draw.panel(ctx, x: x, y: py, w: pw, h: ph, accent: Color.blue)
-        Draw.text(ctx, "CPU", x: x + 20, y: py + 14, font: Fonts.system(24, weight: .bold), color: Color.blue)
-        // Arc gauge
-        let gcx = x + 100, gcy = py + 138
-        Draw.arcGauge(ctx, cx: gcx, cy: gcy, radius: 70,
-                      percent: cpu.total,
-                      color: Color.forPercent(cpu.total),
-                      colorDark: Color.forPercentDark(cpu.total), thickness: 13)
-        Draw.centeredText(ctx, String(format: "%.0f", cpu.total),
-                          cx: gcx, y: gcy - 28,
-                          font: Fonts.system(50, weight: .bold), color: Color.textW)
-        Draw.centeredText(ctx, "%", cx: gcx, y: gcy + 24,
-                          font: Fonts.system(20), color: Color.textS)
-
-        // Per-core bars — E-cores first, then P-cores, shifted down half a row
-        let barX = x + 194
-        let barW = pw - 218
-        let coreCount = cpu.perCore.count
-        let bottomLimit = py + ph - 96
-        let fontSize: CGFloat = coreCount > 16 ? 12 : (coreCount > 10 ? 14 : 16)
-        let barH = coreCount > 16 ? 8 : (coreCount > 10 ? 10 : 10)
-        let spacing = min(36, (bottomLimit - py - 18) / max(coreCount, 1))
-        let startY = py + 18 + spacing / 2  // shifted down half a row
-
-        let pCoreCount = cpu.pCoreCount
-        let eCoreCount = coreCount - pCoreCount
-
-        // Reorder: E-cores first, then P-cores
-        for row in 0..<coreCount {
-            let by = startY + row * spacing
-            if by + Int(fontSize) > bottomLimit { break }
-
-            let coreIndex: Int
-            let isECore: Bool
-            let label: String
-            if row < eCoreCount {
-                // E-core rows first
-                coreIndex = pCoreCount + row
-                isECore = true
-                label = "E\(row + 1)"
-            } else {
-                // P-core rows after
-                coreIndex = row - eCoreCount
-                isECore = false
-                label = "P\(row - eCoreCount + 1)"
-            }
-
-            let pct = coreIndex < cpu.perCore.count ? cpu.perCore[coreIndex] : 0
-            let barColor = isECore ? Color.cyan : Color.forPercent(pct)
-
-            Draw.text(ctx, label, x: barX, y: by,
-                      font: Fonts.system(fontSize), color: isECore ? Color.cyan : Color.textD)
-            Draw.bar(ctx, x: barX + 28, y: by + 4, w: barW - 78, h: barH,
-                     percent: pct, color: barColor)
-            Draw.text(ctx, String(format: "%.0f%%", pct),
-                      x: barX + barW - 46, y: by,
-                      font: Fonts.system(fontSize), color: Color.textS)
-        }
-
-        // Temp + Load — large, spanning the full panel width at the bottom.
-        // Label on the left, value right-aligned to the panel edge.
-        let rightEdge = CGFloat(x + pw - 18)
-        let tempY = py + ph - 78
-        if let cpuTemp = temp.cpuTemp {
-            let tempColor = cpuTemp > 65 ? Color.red : (cpuTemp > 50 ? Color.orange : Color.green)
-            Draw.text(ctx, "Temp", x: x + 18, y: tempY + 8,
-                      font: Fonts.system(26, weight: .medium), color: Color.textL)
-            let vStr = String(format: "%.0f°C", cpuTemp)
-            let vFont = Fonts.system(42, weight: .bold)
-            let vW = (vStr as NSString).size(withAttributes: [.font: vFont]).width
-            Draw.text(ctx, vStr, x: Int(rightEdge - vW), y: tempY,
-                      font: vFont, color: tempColor)
-        }
-        let loadY = py + ph - 34
-        let (l1, l5, l15) = cpu.loadAvg
-        Draw.text(ctx, "Load", x: x + 18, y: loadY,
-                  font: Fonts.system(22, weight: .medium), color: Color.textL)
-        let lStr = String(format: "%.1f / %.1f / %.1f", l1, l5, l15)
-        let lFont = Fonts.system(26, weight: .medium)
-        let lW = (lStr as NSString).size(withAttributes: [.font: lFont]).width
-        Draw.text(ctx, lStr, x: Int(rightEdge - lW), y: loadY,
-                  font: lFont, color: Color.textS)
-    }
-
-    /// Pikachu in the left space below the gauge — its electricity scales with
-    /// CPU load (the machine's "power draw"). While an AI agent is working it
-    /// hops and turns to face left/right, like it's cheering the machine on.
-    /// Time-driven, so it draws per frame on top of the cached static layer.
-    private func renderCPUAnimated(_ ctx: CGContext, cpuTotal: Double,
-                                   agentsBusy: Bool, t: Double) {
-        guard let pika = PikachuAsset.image else { return }
-        let x = Layout.panelX(0)
-        let py = Layout.panelY
-        let size: CGFloat = 132
-        var rect = CGRect(x: CGFloat(x + 100) - size / 2, y: CGFloat(py + 210),
-                          width: size, height: size)
-        var flip = false
-        if agentsBusy {
-            let hop = CGFloat(abs(sin(t * .pi * 2)) * 9)   // ~2 hops/sec
-            rect.origin.y -= hop                            // up (flipped coords)
-            flip = Int(t * 2) % 4 >= 2                       // turn every ~1s
-        }
-        drawElectricity(ctx, around: rect, intensity: cpuTotal, t: t)
-        drawImageUpright(ctx, pika, in: rect, flipX: flip)
-    }
-
-    /// Yellow lightning crackling around Pikachu — more/brighter bolts as `intensity`
-    /// (CPU %) rises. Flickers with `t` so it animates while the frame rate is high.
-    private func drawElectricity(_ ctx: CGContext, around rect: CGRect,
-                                 intensity: Double, t: Double) {
-        let level = min(max(intensity / 100, 0), 1)
-        let yellow = CGColor(red: 1.0, green: 0.9, blue: 0.15, alpha: 1)
-        let bolts = 2 + Int(level * 6)             // 2…8 bolts
-        ctx.setStrokeColor(yellow); ctx.setLineCap(.round); ctx.setLineJoin(.round)
-        for i in 0..<bolts {
-            // Twinkle: each bolt blinks on/off on its own phase
-            if (Int(t * 14) + i * 5) % 3 == 0 { continue }
-            let ang = Double(i) / Double(bolts) * 2 * .pi + t * 0.7
-            let ax = rect.midX + CGFloat(cos(ang)) * rect.width * 0.44
-            let ay = rect.midY + CGFloat(sin(ang)) * rect.height * 0.42
-            // Jagged 3-segment bolt pointing outward from the anchor
-            let len = CGFloat(9 + level * 15)
-            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
-            let nx = -dy, ny = dx                  // perpendicular for the zigzag
-            ctx.setLineWidth(1.6 + CGFloat(level) * 1.2)
-            let jag = 4 + level * 3
-            ctx.move(to: CGPoint(x: ax, y: ay))
-            ctx.addLine(to: CGPoint(x: ax + dx * len * 0.4 + nx * CGFloat(jag),
-                                    y: ay + dy * len * 0.4 + ny * CGFloat(jag)))
-            ctx.addLine(to: CGPoint(x: ax + dx * len * 0.7 - nx * CGFloat(jag),
-                                    y: ay + dy * len * 0.7 - ny * CGFloat(jag)))
-            ctx.addLine(to: CGPoint(x: ax + dx * len, y: ay + dy * len))
-            ctx.strokePath()
-        }
-    }
-
-    // MARK: - Memory Panel
-
-    private func renderMemoryStatic(_ ctx: CGContext, mem: MemorySnapshot,
-                                    sys: SystemSnapshot?, t: Double) {
-        let x = Layout.panelX(4)
-        let pw = Layout.panelWidth
-        let py = Layout.panelY
-        let totalGB = Double(mem.total) / (1024 * 1024 * 1024)
-        let pct = mem.percent
-
-        Draw.panel(ctx, x: x, y: py, w: pw, h: Layout.panelHeight, accent: Color.green)
-        Draw.text(ctx, "MEMORY", x: x + 20, y: py + 14,
-                  font: Fonts.system(24, weight: .bold), color: Color.green)
-        Draw.text(ctx, String(format: "%.0f GB", totalGB), x: x + pw - 75, y: py + 16,
-                  font: Fonts.system(18), color: Color.textD)
-
-        // Arc gauge — length = used% (utilization gauge), COLOR = macOS memory pressure.
-        // A Mac using RAM as cache (high used%, low pressure) is healthy → stays green.
-        let gcx = x + 100, gcy = py + 138
-        Draw.arcGauge(ctx, cx: gcx, cy: gcy, radius: 70,
-                      percent: pct,
-                      color: Color.forPressure(mem.pressure),
-                      colorDark: Color.forPressureDark(mem.pressure), thickness: 13)
-        Draw.centeredText(ctx, String(format: "%.0f", pct), cx: gcx, y: gcy - 28,
-                          font: Fonts.system(50, weight: .bold), color: Color.textW)
-        Draw.centeredText(ctx, "%", cx: gcx, y: gcy + 24,
-                          font: Fonts.system(20), color: Color.textS)
-
-        // Breakdown
-        let rx = x + 194
-        let rw = pw - 218
-        var ry = py + 48
-
-        Draw.text(ctx, "Breakdown", x: rx, y: ry,
-                  font: Fonts.system(18), color: Color.textL)
-        ry += 28
-
-        let activeGB = Double(mem.active) / (1024 * 1024 * 1024)
-        let wiredGB = Double(mem.wired) / (1024 * 1024 * 1024)
-        let compressedGB = Double(mem.compressed) / (1024 * 1024 * 1024)
-        let availGB = Double(mem.available) / (1024 * 1024 * 1024)
-
-        let items: [(String, Double, CGColor)] = [
-            ("Active", activeGB, Color.green),
-            ("Wired", wiredGB, Color.orange),
-            ("Compressed", compressedGB, Color.purple),
-            ("Available", availGB, Color.cyan),
-        ]
-        for (label, val, color) in items {
-            Draw.text(ctx, label, x: rx, y: ry,
-                      font: Fonts.system(17), color: Color.textL)
-            let valStr = String(format: "%.1fG", val)
-            let valFont = Fonts.system(17)
-            let valW = (valStr as NSString).size(withAttributes: [.font: valFont]).width
-            Draw.text(ctx, valStr, x: Int(CGFloat(rx + rw) - valW), y: ry,
-                      font: valFont, color: Color.textS)
-            Draw.bar(ctx, x: rx, y: ry + 24, w: rw, h: 10,
-                     percent: val / totalGB * 100, color: color)
-            ry += 48
-        }
-
-        // Bottom: the divider "table" the Bongo Cat taps on (the cat itself is
-        // animated and drawn per frame). Swap monitoring removed — this space
-        // shows the date/time.
-        let ph = Layout.panelHeight
-        let dividerY = py + ph - 116
-        let cx0 = x + 16
-        let cw = pw - 32
-        Draw.line(ctx, from: CGPoint(x: cx0, y: dividerY),
-                  to: CGPoint(x: cx0 + cw, y: dividerY), color: Color.border)
-
-        // Right of the cat: date, weekday, uptime, processes
-        let date = Date(timeIntervalSince1970: t)
-        formatterLock.lock()
-        let dateStr = dateFormatter.string(from: date)
-        let weekdayStr = weekdayFormatter.string(from: date)
-        formatterLock.unlock()
-        let ix = x + 190
-        Draw.text(ctx, dateStr, x: ix, y: py + ph - 196,
-                  font: Fonts.system(22, weight: .semibold), color: Color.textW)
-        Draw.text(ctx, weekdayStr, x: ix, y: py + ph - 170,
-                  font: Fonts.system(16), color: Color.textS)
-
-        let iw = pw - (ix - x) - 16
-        func stat(_ label: String, _ value: String, _ sy: Int) {
-            Draw.text(ctx, label, x: ix, y: sy, font: Fonts.system(15), color: Color.textL)
-            let vf = Fonts.system(15, weight: .medium)
-            let vw = (value as NSString).size(withAttributes: [.font: vf]).width
-            Draw.text(ctx, value, x: Int(CGFloat(ix + iw) - vw), y: sy, font: vf, color: Color.textS)
-        }
-        if let sys {
-            let h = sys.uptimeSeconds / 3600, m = (sys.uptimeSeconds % 3600) / 60
-            let up = h >= 24 ? "\(h / 24)d \(h % 24)h" : "\(h)h \(m)m"
-            stat("Uptime", up, py + ph - 142)
-            stat("Procs", "\(sys.processCount)", py + ph - 120)
-        }
-
-    }
-
-    /// The memory panel's moving parts: Bongo Cat tapping the divider, and the
-    /// seconds clock below it. Drawn per frame on top of the cached static layer.
-    private func renderMemoryAnimated(_ ctx: CGContext, agentsBusy: Bool, t: Double) {
-        let x = Layout.panelX(4)
-        let pw = Layout.panelWidth
-        let py = Layout.panelY
-        let ph = Layout.panelHeight
-        let dividerY = py + ph - 116
-
-        let tapPhase = Int(t * 5) % 2 == 0
-        drawBongoCat(ctx, cx: x + 96, baseY: dividerY, tapping: agentsBusy, phase: tapPhase)
-
-        // Clock — big, centered across the full panel width, below the divider
-        Draw.centeredText(ctx, clockString(t: t),
-                          cx: x + pw / 2, y: dividerY + 30,
-                          font: Fonts.system(66, weight: .medium), color: Color.textW)
-    }
-
-    // MARK: - Bongo Cat (real line-art sprite, kuroni/bongocat-osu)
-
-    /// Draw the classic Bongo Cat: the real line-art head sprite peeking over a desk,
-    /// with a keyboard and two pink paws that slap it (`baseY` is the desk line). When
-    /// `tapping`, the paws alternate; otherwise they rest and a "z" floats up.
-    private func drawBongoCat(_ ctx: CGContext, cx: Int, baseY: Int, tapping: Bool, phase: Bool) {
-        let dark = CGColor(red: 30/255, green: 34/255, blue: 48/255, alpha: 1)
-        let pink = CGColor(red: 244/255, green: 150/255, blue: 174/255, alpha: 1)
-        let kbTop = CGColor(red: 210/255, green: 216/255, blue: 230/255, alpha: 1)
-        let cxD = CGFloat(cx), b = CGFloat(baseY)
-
-        // --- Keyboard on the desk ---
-        let kbW: CGFloat = 152, kbH: CGFloat = 15
-        let kbX = cxD - kbW / 2, kbY = b - kbH
-        let kbPath = CGPath(roundedRect: CGRect(x: kbX, y: kbY, width: kbW, height: kbH),
-                            cornerWidth: 4, cornerHeight: 4, transform: nil)
-        ctx.setFillColor(kbTop); ctx.addPath(kbPath); ctx.fillPath()
-        ctx.setStrokeColor(dark); ctx.setLineWidth(1.5); ctx.addPath(kbPath); ctx.strokePath()
-        ctx.setLineWidth(1)
-        var kx = kbX + 13
-        while kx < kbX + kbW - 6 {
-            ctx.move(to: CGPoint(x: kx, y: kbY + 2)); ctx.addLine(to: CGPoint(x: kx, y: kbY + kbH - 2))
-            kx += 13
-        }
-        ctx.strokePath()
-
-        // --- Cat head sprite, chin just above the keyboard ---
-        if let cat = BongoCatAsset.image {
-            let cw: CGFloat = 148
-            let ch = cw * CGFloat(cat.height) / CGFloat(cat.width)
-            let rect = CGRect(x: cxD - cw / 2, y: kbY - 4 - ch, width: cw, height: ch)
-            drawImageUpright(ctx, cat, in: rect)
-        }
-
-        // --- Pink paws resting on / slapping the keyboard, outlined to match line art ---
-        let pawRX: CGFloat = 13, pawRY: CGFloat = 10
-        let downY = kbY + 2, upY = kbY - 14         // down = on keys, up = lifted to tap
-        let lY = tapping ? (phase ? upY : downY) : downY
-        let rY = tapping ? (phase ? downY : upY) : downY
-        for (px, py2) in [(cxD - 34, lY), (cxD + 34, rY)] {
-            let r = CGRect(x: px - pawRX, y: py2 - pawRY, width: pawRX * 2, height: pawRY * 2)
-            ctx.setFillColor(pink); ctx.fillEllipse(in: r)
-            ctx.setStrokeColor(dark); ctx.setLineWidth(2); ctx.strokeEllipse(in: r)
-        }
-
-        // Zzz when dozing
-        if !tapping {
-            Draw.text(ctx, "z", x: Int(cxD) + 60, y: Int(kbY) - 74,
-                      font: Fonts.system(16, weight: .bold), color: Color.textL)
-            Draw.text(ctx, "z", x: Int(cxD) + 72, y: Int(kbY) - 88,
-                      font: Fonts.system(12, weight: .bold), color: Color.textD)
-        }
-    }
-
-    /// Draw a CGImage upright inside `rect` within the flipped (y-down) context.
-    /// `flipX` mirrors it horizontally (for facing left/right).
-    private func drawImageUpright(_ ctx: CGContext, _ image: CGImage, in rect: CGRect,
-                                 flipX: Bool = false) {
-        ctx.saveGState()
-        if flipX {
-            ctx.translateBy(x: rect.maxX, y: rect.minY + rect.height)
-            ctx.scaleBy(x: -1, y: -1)
-        } else {
-            ctx.translateBy(x: rect.minX, y: rect.minY + rect.height)
-            ctx.scaleBy(x: 1, y: -1)
-        }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
-        ctx.restoreGState()
-    }
-
-    // MARK: - AI Agents Panel (triple width)
-
-    /// Fixed geometry of the triple-width agents panel, shared by the frame,
-    /// tint and content passes so the three always agree.
-    private enum AgentsLayout {
-        static let x = Layout.panelX(1)
-        static let pw = Layout.panelWidth * 3 + Layout.gap * 2
-        static let midX = x + pw / 2
-        static let colW = pw / 2 - 40
-        static let claudeX = x + 22
-        static let codexX = midX + 18
-    }
-
-    /// The agents panel chrome: panel, title, column divider. Static.
-    private func renderAgentsFrame(_ ctx: CGContext) {
-        let x = AgentsLayout.x
-        let pw = AgentsLayout.pw
-        let py = Layout.panelY
-        let ph = Layout.panelHeight
-
-        Draw.panel(ctx, x: x, y: py, w: pw, h: ph, accent: Color.purple)
-        Draw.text(ctx, "AI AGENTS", x: x + 20, y: py + 14,
-                  font: Fonts.system(24, weight: .bold), color: Color.purple)
-
-        // Vertical divider between columns
-        Draw.line(ctx, from: CGPoint(x: AgentsLayout.midX, y: py + 52),
-                  to: CGPoint(x: AgentsLayout.midX, y: py + ph - 14), color: Color.border)
-    }
-
-    /// Column background — three states, agent-tinted:
-    ///   needsAttention (done / waiting) → hard on/off blink (high-contrast alert)
-    ///   isWorking      (running a turn)  → slow, gentle breathing (~5s period)
-    ///   idle                            → static tint
-    /// Time-driven, drawn per frame UNDER the cached column content layer.
-    private func renderColumnTint(_ ctx: CGContext, x: Int, w: Int, py: Int,
-                                  name: String, accent: CGColor, usage: AgentUsage,
-                                  t: Double) {
-        let ph = Layout.panelHeight
-        let bgRect = CGRect(x: CGFloat(x - 12), y: CGFloat(py + 42),
-                            width: CGFloat(w + 24), height: CGFloat(ph - 56))
-        let bgPath = CGPath(roundedRect: bgRect, cornerWidth: 12, cornerHeight: 12,
-                            transform: nil)
-        let base: CGFloat = name == "CLAUDE" ? 0.09 : 0.08
-        let blinkOn = Int(t * 2) % 2 == 0
-        // Linear triangle breathing (0→1→0 over 5s). A constant per-frame delta reads
-        // far smoother than cosine easing at the display's low frame rate — no stutter
-        // where the cosine flattens near its peaks/troughs.
-        let phase = t.truncatingRemainder(dividingBy: 5) / 5        // 0..1
-        let breath = CGFloat(phase < 0.5 ? phase * 2 : (1 - phase) * 2)
-        var bgAlpha = base
-        if usage.needsAttention {
-            bgAlpha = blinkOn ? 0.36 : 0.10
-        } else if usage.isWorking {
-            bgAlpha = base + 0.13 * breath
-        }
-        ctx.setFillColor(accent.copy(alpha: bgAlpha) ?? accent)
-        ctx.addPath(bgPath)
-        ctx.fillPath()
-        if usage.needsAttention {
-            ctx.setStrokeColor(accent.copy(alpha: blinkOn ? 0.9 : 0.25) ?? accent)
-            ctx.setLineWidth(2)
-            ctx.addPath(bgPath)
-            ctx.strokePath()
-        } else if usage.isWorking {
-            // Faint breathing border to reinforce the "alive/working" feel
-            ctx.setStrokeColor(accent.copy(alpha: 0.12 + 0.28 * breath) ?? accent)
-            ctx.setLineWidth(1.5)
-            ctx.addPath(bgPath)
-            ctx.strokePath()
-        }
-    }
-
-    /// Everything data-driven in one agent column — header, project, message,
-    /// tokens, quota. Cached in the transparent columns layer.
-    private func renderColumnContent(_ ctx: CGContext, x: Int, w: Int, py: Int,
-                                     name: String, accent: CGColor, usage: AgentUsage) {
-        let ph = Layout.panelHeight
-
-        // Header: name + activity indicator (right-aligned "● now" / "12m ago")
-        Draw.text(ctx, name, x: x, y: py + 50,
-                  font: Fonts.system(24, weight: .bold), color: accent)
-        let (agoStr, active) = MonitorRenderer.agoDisplay(usage)
-        let agoFont = Fonts.system(17, weight: .medium)
-        let agoColor = active ? Color.green : Color.textD
-        let agoW = (agoStr as NSString).size(withAttributes: [.font: agoFont]).width
-        Draw.text(ctx, agoStr, x: Int(CGFloat(x + w) - agoW), y: py + 56,
-                  font: agoFont, color: agoColor)
-        let dotR: CGFloat = 5
-        ctx.setFillColor(agoColor)
-        ctx.fillEllipse(in: CGRect(x: CGFloat(x + w) - agoW - dotR * 2 - 8,
-                                   y: CGFloat(py + 56) + 10 - dotR,
-                                   width: dotR * 2, height: dotR * 2))
-
-        // Header extras, laid out left to right after the column name: the active
-        // model, then the blocked-on-you badge. A shared cursor keeps them from
-        // overlapping, and each is dropped rather than drawn if it would run into
-        // the right-aligned ago text.
-        let nameW = (name as NSString)
-            .size(withAttributes: [.font: Fonts.system(24, weight: .bold)]).width
-        var cursor = CGFloat(x) + nameW + 14
-        let rightLimit = CGFloat(x + w) - agoW - 24
-
-        if let id = usage.model {
-            let label = shortModel(id)
-            let mFont = Fonts.system(16, weight: .medium)
-            let mW = (label as NSString).size(withAttributes: [.font: mFont]).width
-            if cursor + mW < rightLimit {
-                Draw.text(ctx, label, x: Int(cursor), y: py + 56,
-                          font: mFont, color: Color.textL)
-                cursor += mW + 12
-            }
-        }
-
-        // Solid amber so the badge stays legible through the attention blink.
-        if let reason = usage.waitingFor {
-            let label = waitingLabel(reason)
-            let bFont = Fonts.system(16, weight: .bold)
-            let bW = (label as NSString).size(withAttributes: [.font: bFont]).width
-            let padX: CGFloat = 9, padY: CGFloat = 4
-            let by = CGFloat(py + 50) + 3
-            if cursor + bW + padX * 2 < rightLimit {
-                let pill = CGRect(x: cursor, y: by, width: bW + padX * 2,
-                                  height: bFont.pointSize + padY * 2)
-                ctx.setFillColor(Color.orange)
-                ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 5, cornerHeight: 5,
-                                   transform: nil))
-                ctx.fillPath()
-                Draw.text(ctx, label, x: Int(cursor + padX), y: Int(by + padY - 1),
-                          font: bFont, color: Color.bgTop)
-            }
-        }
-
-        // Current session — TOP. Project (+ step badge), plan progress, live activity.
-        var y = py + 90
-        if let project = usage.project {
-            // Step badge "步骤 4/6" right-aligned on the project line, when a plan exists
-            var projMaxW = CGFloat(w)
-            if let cur = usage.stepCurrent, let total = usage.stepTotal {
-                let badge = "步骤 \(cur)/\(total)"
-                let bFont = Fonts.system(18, weight: .semibold)
-                let bW = (badge as NSString).size(withAttributes: [.font: bFont]).width
-                Draw.text(ctx, badge, x: Int(CGFloat(x + w) - bW), y: y + 4,
-                          font: bFont, color: accent)
-                projMaxW = CGFloat(w) - bW - 16
-            }
-            Draw.text(ctx, textWrapper.truncate(project, font: Fonts.system(26, weight: .semibold),
-                                                maxW: projMaxW),
-                      x: x, y: y, font: Fonts.system(26, weight: .semibold), color: Color.textW)
-            y += 38
-        }
-
-        // Plan progress — compact segmented bar (the badge conveys N/M; no text line,
-        // so the message below gets the room)
-        if let cur = usage.stepCurrent, let total = usage.stepTotal, total > 0 {
-            drawStepBar(ctx, x: x, y: y, w: w, current: cur, total: total, accent: accent)
-            y += 20
-        }
-
-        // Latest message — what the agent last said (never the commands it ran).
-        // Markdown tables/lists are laid out structurally; plain text just wraps.
-        let actText = usage.activity ?? (usage.available ? "空闲" : "—")
-        let msgBottom = py + ph - 140   // token divider sits here
-        renderMessage(ctx, text: actText, x: x, y: y, w: w, bottom: msgBottom, accent: accent)
-
-        // Token usage — large, anchored near the bottom of the column
-        let tokY = py + ph - 126
-        Draw.line(ctx, from: CGPoint(x: x, y: tokY - 12),
-                  to: CGPoint(x: x + w, y: tokY - 12), color: Color.border)
-        Draw.text(ctx, "今日 Token", x: x, y: tokY,
-                  font: Fonts.system(19), color: Color.textL)
-        Draw.text(ctx, MonitorRenderer.formatTokensCN(usage.todayTotalTokens), x: x, y: tokY + 24,
-                  font: Fonts.system(46, weight: .bold), color: Color.textW)
-
-        // In / Out — right-aligned, level with the label + big number
-        let ioFont = Fonts.system(20, weight: .medium)
-        let ioRows: [(String, UInt64)] = [
-            ("In", usage.todayInputTokens),
-            ("Out", usage.todayOutputTokens),
-        ]
-        for (i, row) in ioRows.enumerated() {
-            let ry = tokY + 6 + i * 30
-            let valStr = MonitorRenderer.formatTokensCN(row.1)
-            let valW = (valStr as NSString).size(withAttributes: [.font: ioFont]).width
-            Draw.text(ctx, valStr, x: Int(CGFloat(x + w) - valW), y: ry,
-                      font: ioFont, color: Color.textS)
-            let labelW = (row.0 as NSString).size(withAttributes: [.font: ioFont]).width
-            Draw.text(ctx, row.0, x: Int(CGFloat(x + w) - valW - labelW - 10), y: ry,
-                      font: ioFont, color: Color.textL)
-        }
-
-        // Quota (Codex): remaining percentage + reset countdown + bar
-        if let used = usage.quotaUsedPercent {
-            let remaining = max(0, 100 - used)
-            let qColor: CGColor = remaining > 50 ? Color.green
-                : (remaining > 20 ? Color.orange : Color.red)
-            let qy = tokY + 78
-            Draw.text(ctx, String(format: "剩余额度 %.0f%%", remaining), x: x, y: qy,
-                      font: Fonts.system(21, weight: .medium), color: qColor)
-            if let resets = usage.quotaResetsAt {
-                let resetStr = MonitorRenderer.quotaResetDisplay(
-                    secondsUntilReset: max(0, Int(resets.timeIntervalSinceNow)))
-                let rFont = Fonts.system(17)
-                let rW = (resetStr as NSString).size(withAttributes: [.font: rFont]).width
-                Draw.text(ctx, resetStr, x: Int(CGFloat(x + w) - rW), y: qy + 3,
-                          font: rFont, color: Color.textD)
-            }
-            Draw.bar(ctx, x: x, y: qy + 28, w: w, h: 8,
-                     percent: remaining, color: qColor)
-        }
-    }
-
-    /// Segmented plan-progress bar: completed steps solid, current bright, pending dim.
-    private func drawStepBar(_ ctx: CGContext, x: Int, y: Int, w: Int,
-                             current: Int, total: Int, accent: CGColor) {
-        guard total > 0 else { return }
-        let gap = 4
-        let segW = (w - gap * (total - 1)) / total
-        guard segW > 0 else { return }
-        for i in 0..<total {
-            let sx = x + i * (segW + gap)
-            let color: CGColor
-            if i < current - 1 {          // completed
-                color = accent.copy(alpha: 0.5) ?? accent
-            } else if i == current - 1 {  // current
-                color = accent
-            } else {                      // pending
-                color = Color.barBG
-            }
-            let rect = CGRect(x: CGFloat(sx), y: CGFloat(y), width: CGFloat(segW), height: 7)
-            ctx.setFillColor(color)
-            ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil))
-            ctx.fillPath()
-        }
-    }
-
-    /// The header's activity indicator text and whether it counts as active.
-    /// Shared by drawing and the columns cache key so they can't disagree.
-    static func agoDisplay(_ usage: AgentUsage) -> (text: String, active: Bool) {
-        let active = (usage.secondsSinceActive ?? Int.max) < 90
-        if !usage.available { return ("not found", active) }
-        guard let s = usage.secondsSinceActive else { return ("no session", active) }
-        if active { return ("now", active) }
-        let text = s < 3600 ? "\(s / 60)m ago"
-            : (s < 86400 ? "\(s / 3600)h ago" : "\(s / 86400)d ago")
-        return (text, active)
-    }
-
-    /// Quota reset countdown text — shared by drawing and the columns cache key.
-    static func quotaResetDisplay(secondsUntilReset secs: Int) -> String {
-        secs >= 86400 ? "\(secs / 86400)天后重置"
-            : (secs >= 3600 ? "\(secs / 3600)小时后重置" : "\(max(secs / 60, 1))分钟后重置")
-    }
-
-    /// 中文数量格式："33.99万"、"1.02亿"。1万以下显示原始数字。
-    private static func formatTokensCN(_ n: UInt64) -> String {
-        let v = Double(n)
-        if v >= 1e8 {
-            let y = v / 1e8
-            return String(format: y < 100 ? "%.2f亿" : "%.1f亿", y)
-        }
-        if v >= 1e4 {
-            let w = v / 1e4
-            return String(format: w < 100 ? "%.2f万" : (w < 1000 ? "%.1f万" : "%.0f万"), w)
-        }
-        return "\(n)"
-    }
-
-    // MARK: - Agent message layout (markdown-aware)
-
-    /// Render an agent message top-down within [y, bottom): markdown tables become
-    /// aligned grids, `- ` bullets and prose wrap. Stops when vertical space runs out.
-    private func renderMessage(_ ctx: CGContext, text: String, x: Int, y: Int, w: Int,
-                               bottom: Int, accent: CGColor) {
-        let proseFont = Fonts.system(19)
-        let lineH = 26
-        var cy = y
-        // Trim once up front: this runs every frame, and the loop below used to
-        // re-trim the same lines several times over.
-        let raw = text.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-
-        // reserve[j] = lines the blocks from j onward need at minimum, so a long
-        // paragraph can be told how much room it must leave for its successors.
-        // Table rows want one line each; anything else gets the 2-line floor every
-        // prose block is guaranteed. Computed as a suffix sum so the layout stays
-        // linear in the number of lines.
-        var reserve = [Int](repeating: 0, count: raw.count + 1)
-        for j in stride(from: raw.count - 1, through: 0, by: -1) {
-            let cost = raw[j].isEmpty ? 0 : (isTableLine(raw[j]) ? 1 : 2)
-            reserve[j] = reserve[j + 1] + cost
-        }
-
-        var i = 0
-        while i < raw.count && cy + 20 <= bottom {
-            let line = raw[i]
-            if line.isEmpty { i += 1; continue }
-
-            if isTableLine(line) {
-                // Consume the contiguous run of table rows and render as a grid
-                var block: [String] = []
-                while i < raw.count && isTableLine(raw[i]) {
-                    block.append(raw[i])
-                    i += 1
-                }
-                cy = renderTable(ctx, rows: block, x: x, y: cy, w: w, bottom: bottom, accent: accent)
-            } else {
-                // Prose / bullet — wrap, capped so this block cannot crowd out what
-                // follows (typically a markdown table). Budget against what actually
-                // comes next rather than a flat 2 lines: an agent mid-turn usually
-                // writes one long unbroken paragraph, and the flat cap rendered two
-                // lines of it and left the rest of the column blank. With nothing
-                // after it, a paragraph may use the whole panel.
-                let remaining = (bottom - cy) / lineH
-                guard remaining > 0 else { break }
-                let cap = max(2, remaining - reserve[i + 1])
-                let wrapped = textWrapper.wrap(stripMarkdown(line), font: proseFont,
-                                               maxW: CGFloat(w), maxLines: min(cap, remaining))
-                for wl in wrapped {
-                    if cy + lineH > bottom { break }
-                    Draw.text(ctx, wl, x: x, y: cy, font: proseFont, color: Color.textS)
-                    cy += lineH
-                }
-                i += 1
-            }
-        }
-    }
-
-    private func isTableLine(_ s: String) -> Bool {
-        s.hasPrefix("|") && s.filter { $0 == "|" }.count >= 2
-    }
-
-    /// A markdown separator cell like `---`, `:--`, `--:`, `:-:`.
-    private func isSeparatorCell(_ s: String) -> Bool {
-        !s.isEmpty && s.allSatisfy { $0 == "-" || $0 == ":" } && s.contains("-")
-    }
-
-    private func stripMarkdown(_ s: String) -> String {
-        s.replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "**", with: "")
-    }
-
-    /// Render markdown table rows as an aligned grid. Returns the new y below it.
-    private func renderTable(_ ctx: CGContext, rows rawRows: [String], x: Int, y: Int,
-                             w: Int, bottom: Int, accent: CGColor) -> Int {
-        // Parse into cell rows, dropping the separator row and empty edge cells
-        var rows: [[String]] = []
-        for line in rawRows {
-            var cells = line.components(separatedBy: "|").map {
-                stripMarkdown($0.trimmingCharacters(in: .whitespaces))
-            }
-            if cells.first == "" { cells.removeFirst() }
-            if cells.last == "" { cells.removeLast() }
-            if cells.allSatisfy({ isSeparatorCell($0) }) { continue }
-            if !cells.isEmpty { rows.append(cells) }
-        }
-        guard !rows.isEmpty else { return y }
-
-        let cols = rows.map(\.count).max() ?? 1
-        let rowH = 24
-        let colGap = 8
-        let colW = (w - colGap * (cols - 1)) / max(cols, 1)
-        guard colW > 20 else { return y }
-        let cellFont = Fonts.system(16)
-        let headFont = Fonts.system(16, weight: .semibold)
-
-        var cy = y + 2
-        for (ri, row) in rows.enumerated() {
-            if cy + rowH > bottom { break }
-            for ci in 0..<cols {
-                let cell = ci < row.count ? row[ci] : ""
-                if cell.isEmpty { continue }
-                let cx = x + ci * (colW + colGap)
-                let font = ri == 0 ? headFont : cellFont
-                let color = ri == 0 ? accent : Color.textS
-                Draw.text(ctx, textWrapper.truncate(cell, font: font, maxW: CGFloat(colW)),
-                          x: cx, y: cy, font: font, color: color)
-            }
-            cy += rowH
-            if ri == 0 {  // underline under the header row
-                Draw.line(ctx, from: CGPoint(x: x, y: cy - 4),
-                          to: CGPoint(x: x + w, y: cy - 4), color: Color.border)
-            }
-        }
-        return cy + 4
-    }
-
-
 }

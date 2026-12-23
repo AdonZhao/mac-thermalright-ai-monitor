@@ -43,6 +43,7 @@ final class AppState {
     var refreshInterval: Double
     var rotateDisplay: Bool
     var night: NightSchedule
+    var layout: DashboardLayout
 
     // Metrics (for menu bar display)
     var frameCount = 0
@@ -62,6 +63,7 @@ final class AppState {
         self.brightness = saved.brightness
         self.refreshInterval = saved.refreshInterval
         self.night = saved.night
+        self.layout = saved.layout
     }
 
     /// The persisted settings as they currently stand in memory.
@@ -70,7 +72,8 @@ final class AppState {
             rotateDisplay: rotateDisplay,
             brightness: brightness,
             refreshInterval: refreshInterval,
-            night: night)
+            night: night,
+            layout: layout)
     }
 
     // MARK: - Lifecycle

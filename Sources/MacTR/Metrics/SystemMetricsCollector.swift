@@ -86,6 +86,11 @@ extension CPUSnapshot: Equatable {
     }
 }
 extension MemorySnapshot: Equatable {}
+extension GPUSnapshot: Equatable {}
+extension DiskSnapshot: Equatable {}
+extension NetworkSnapshot: Equatable {}
+extension DiskIOSnapshot: Equatable {}
+extension BatterySnapshot: Equatable {}
 extension TemperatureSnapshot: Equatable {}
 extension SystemSnapshot: Equatable {}
 

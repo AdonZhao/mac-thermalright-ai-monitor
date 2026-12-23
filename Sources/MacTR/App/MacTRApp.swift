@@ -45,27 +45,37 @@ struct MacTREntry {
         }
 
         // Snapshot mode: render one frame and save as PNG
-        // Usage: --snapshot path.png [--cores N]
+        // Usage: --snapshot path.png [--cores N] [--preset defaultDual|codexFocus|codexWide|systemOnly]
         if CommandLine.arguments.contains("--snapshot") {
             let renderer = MonitorRenderer()
             let simCores = parseFlag(CommandLine.arguments, flag: "--cores")
-
-            // Prime metrics collection (required for real data render)
-            renderer.startMetrics()
-            Thread.sleep(forTimeInterval: 0.5)
-            for _ in 0..<30 { _ = renderer.render(); Thread.sleep(forTimeInterval: 0.1) }
+            let presetName = parseStringFlag(CommandLine.arguments, flag: "--preset")
+            let presetLayout = presetName.flatMap { LayoutPreset(rawValue: $0)?.layout }
+            let snapshotLayout = presetLayout ?? (simCores != nil ? .default : Preferences().load().layout)
+            renderer.updateLayout(snapshotLayout)
 
             let image: CGImage?
             if let cores = simCores {
-                log("[Snapshot] Simulating \(cores) cores")
-                image = renderer.renderSimulated(coreCount: cores)
+                log("[Snapshot] Simulating \(cores) cores, layout=\(snapshotLayout.summary)")
+                image = renderer.renderSimulated(coreCount: cores, layout: snapshotLayout)
+            } else if presetLayout != nil {
+                log("[Snapshot] Rendering preset demo, layout=\(snapshotLayout.summary)")
+                renderer.demoMode = true
+                image = renderer.render()
             } else {
+                // Prime metrics collection (required for real data render)
+                renderer.startMetrics()
+                Thread.sleep(forTimeInterval: 0.5)
+                for _ in 0..<30 { _ = renderer.render(); Thread.sleep(forTimeInterval: 0.1) }
                 image = renderer.render()
             }
 
             if let image {
-                let url = URL(fileURLWithPath: CommandLine.arguments.last == "--snapshot"
-                    ? "snapshot.png" : CommandLine.arguments[CommandLine.arguments.firstIndex(of: "--snapshot")! + 1])
+                let snapIdx = CommandLine.arguments.firstIndex(of: "--snapshot")!
+                let outPath = (snapIdx + 1 < CommandLine.arguments.count && !CommandLine.arguments[snapIdx + 1].hasPrefix("--"))
+                    ? CommandLine.arguments[snapIdx + 1]
+                    : "snapshot.png"
+                let url = URL(fileURLWithPath: outPath)
                 if let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
                     CGImageDestinationAddImage(dest, image, nil)
                     CGImageDestinationFinalize(dest)
@@ -126,6 +136,7 @@ final class PreviewController: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
+        renderer.updateLayout(Preferences().load().layout)
         renderer.startMetrics()
         if CommandLine.arguments.contains("--test-flash") {
             renderer.enableTestFlash(seconds: 10)
@@ -786,6 +797,11 @@ private func cliFrameLoop(device: USBDevice, staticJPEG: Data) {
 private func parseFlag(_ args: [String], flag: String) -> Int? {
     guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
     return Int(args[idx + 1])
+}
+
+private func parseStringFlag(_ args: [String], flag: String) -> String? {
+    guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
 }
 
 // MARK: - Test Image

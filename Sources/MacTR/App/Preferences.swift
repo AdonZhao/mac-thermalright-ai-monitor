@@ -11,10 +11,20 @@ struct DisplaySettings: Equatable, Sendable {
     var brightness: Int
     var refreshInterval: Double
     var night: NightSchedule
+    var layout: DashboardLayout
+
+    init(rotateDisplay: Bool, brightness: Int, refreshInterval: Double,
+         night: NightSchedule, layout: DashboardLayout = .default) {
+        self.rotateDisplay = rotateDisplay
+        self.brightness = brightness
+        self.refreshInterval = refreshInterval
+        self.night = night
+        self.layout = layout
+    }
 
     static let `default` = DisplaySettings(
         rotateDisplay: false, brightness: 5, refreshInterval: 0.5,
-        night: .default)
+        night: .default, layout: .default)
 }
 
 /// One refresh interval the Settings picker offers.
@@ -58,6 +68,7 @@ struct Preferences {
         static let nightEnabled = "display.night.enabled"
         static let nightStartMinute = "display.night.startMinute"
         static let nightEndMinute = "display.night.endMinute"
+        static let layout = "display.layout"
     }
 
     /// The unprefixed keys used before `Key` gained its `display.` prefix.
@@ -94,7 +105,8 @@ struct Preferences {
                     default: NightSchedule.default.startMinute),
                 endMinute: Self.validMinute(
                     store.object(forKey: Key.nightEndMinute) as? Int,
-                    default: NightSchedule.default.endMinute)))
+                    default: NightSchedule.default.endMinute)),
+            layout: Self.validLayout(store.data(forKey: Key.layout)))
     }
 
     func save(_ settings: DisplaySettings) {
@@ -108,6 +120,9 @@ struct Preferences {
         store.set(Self.validMinute(settings.night.endMinute,
                                    default: NightSchedule.default.endMinute),
                   forKey: Key.nightEndMinute)
+        if let encoded = try? JSONEncoder().encode(settings.layout.validated()) {
+            store.set(encoded, forKey: Key.layout)
+        }
 
         // Retire the pre-prefix keys now that their values live under the current
         // ones. Without this the fallback in read(_:or:) would have to stay
@@ -145,5 +160,12 @@ struct Preferences {
             return DisplaySettings.default.refreshInterval
         }
         return raw
+    }
+
+    private static func validLayout(_ data: Data?) -> DashboardLayout {
+        guard let data, let decoded = DashboardLayout.decodeTolerantly(from: data) else {
+            return DisplaySettings.default.layout
+        }
+        return decoded
     }
 }

@@ -56,9 +56,27 @@ struct AgentUsage: Sendable {
     }
 }
 
+enum AgentKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case claude
+    case codex
+}
+
+extension AgentUsage {
+    static let empty = AgentUsage(
+        available: false, todayInputTokens: 0, todayOutputTokens: 0,
+        secondsSinceActive: nil, project: nil, activity: nil)
+}
+
 struct AgentsSnapshot: Sendable {
     let claude: AgentUsage
     let codex: AgentUsage
+
+    subscript(_ kind: AgentKind) -> AgentUsage {
+        switch kind {
+        case .claude: return claude
+        case .codex:  return codex
+        }
+    }
 }
 
 // Equatable so the renderer can tell "same data, skip the static-layer rebuild".
@@ -125,8 +143,17 @@ final class AgentUsageCollector: @unchecked Sendable {
     private var codexQuotaLastScan: Date?
 
     func collect() -> AgentsSnapshot {
+        collect(enabled: Set(AgentKind.allCases))
+    }
+
+    func collect(enabled: Set<AgentKind>) -> AgentsSnapshot {
+        guard !enabled.isEmpty else {
+            return AgentsSnapshot(claude: .empty, codex: .empty)
+        }
         rolloverIfNeeded()
-        return AgentsSnapshot(claude: collectClaude(), codex: collectCodex())
+        let claude = enabled.contains(.claude) ? collectClaude() : .empty
+        let codex = enabled.contains(.codex) ? collectCodex() : .empty
+        return AgentsSnapshot(claude: claude, codex: codex)
     }
 
     /// Reset accumulators at local midnight. Timestamps in both formats are
