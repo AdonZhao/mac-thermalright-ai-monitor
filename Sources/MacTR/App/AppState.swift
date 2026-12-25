@@ -41,6 +41,7 @@ final class AppState {
     var currentSet: DisplaySet = .systemMonitor
     var brightness: Int
     var refreshInterval: Double
+    var animationFPS: Int
     var rotateDisplay: Bool
     var night: NightSchedule
     var layout: DashboardLayout
@@ -62,6 +63,7 @@ final class AppState {
         self.rotateDisplay = saved.rotateDisplay
         self.brightness = saved.brightness
         self.refreshInterval = saved.refreshInterval
+        self.animationFPS = saved.animationFPS
         self.night = saved.night
         self.layout = saved.layout
     }
@@ -72,6 +74,7 @@ final class AppState {
             rotateDisplay: rotateDisplay,
             brightness: brightness,
             refreshInterval: refreshInterval,
+            animationFPS: animationFPS,
             night: night,
             layout: layout)
     }

@@ -134,3 +134,30 @@ func currentKeyWinsOverLegacy() throws {
         #expect(Preferences(store: store).load().brightness == 9)
     }
 }
+
+@Test("every animation FPS the picker offers survives a round trip")
+func everyOfferedAnimationFPSRoundTrips() throws {
+    try withThrowawayStore { store in
+        let prefs = Preferences(store: store)
+        for choice in Preferences.animationFPSChoices {
+            var settings = DisplaySettings.default
+            settings.animationFPS = choice.fps
+            prefs.save(settings)
+            #expect(prefs.load().animationFPS == choice.fps,
+                    "\(choice.label) did not survive")
+        }
+    }
+}
+
+@Test("an animation FPS the picker doesn't offer falls back to the default")
+func unsupportedAnimationFPSFallsBack() throws {
+    try withThrowawayStore { store in
+        store.set(99, forKey: Preferences.Key.animationFPS)
+        #expect(Preferences(store: store).load().animationFPS
+            == DisplaySettings.default.animationFPS)
+
+        store.set(-1, forKey: Preferences.Key.animationFPS)
+        #expect(Preferences(store: store).load().animationFPS
+            == DisplaySettings.default.animationFPS)
+    }
+}

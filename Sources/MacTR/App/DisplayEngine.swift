@@ -61,6 +61,13 @@ final class DisplayEngine: @unchecked Sendable {
         .nanoseconds(Int(interval * 1_000_000_000))
     }
 
+    static func frameInterval(night: Bool, animating: Bool,
+                              animationFPS: Int, refreshInterval: Double) -> Double {
+        if night { return 3.0 }
+        if animating, animationFPS > 0 { return 1.0 / Double(animationFPS) }
+        return refreshInterval
+    }
+
     nonisolated(unsafe) private static var _blackFrame: Data?
     static func blackFrame() -> Data? {
         if let f = _blackFrame { return f }
@@ -158,6 +165,7 @@ final class DisplayEngine: @unchecked Sendable {
     func updateSettings(set: DisplaySet, settings: DisplaySettings) {
         log("[Engine] Settings updated: set=\(set.rawValue), "
             + "brightness=\(settings.brightness), interval=\(settings.refreshInterval), "
+            + "animFPS=\(settings.animationFPS), "
             + "rotate=\(settings.rotateDisplay), blanking=\(settings.night.logDescription), "
             + "layout=\(settings.layout.validated().summary)")
         shared.withLock { $0.currentSet = set; $0.settings = settings }
@@ -228,8 +236,13 @@ final class DisplayEngine: @unchecked Sendable {
             // data only changes every ~2s. Run fast (15fps) ONLY while a column is
             // animating (agent working → breathing, or done → blinking); otherwise
             // idle at the configured interval to save CPU/power on this always-on app.
-            let animating = !night && (set == .systemMonitor) && monitorRenderer.wantsHighFrameRate()
-            let frameInterval = night ? 3.0 : (animating ? (1.0 / 15.0) : settings.refreshInterval)
+            let animating = !night && (set == .systemMonitor)
+                && settings.animationFPS > 0
+                && monitorRenderer.wantsHighFrameRate()
+            let frameInterval = DisplayEngine.frameInterval(
+                night: night, animating: animating,
+                animationFPS: settings.animationFPS,
+                refreshInterval: settings.refreshInterval)
             nextDeadline = nextDeadline + DisplayEngine.frameDeadlineStep(frameInterval)
 
             // autoreleasepool forces CG raster data / CGImage release each frame
@@ -245,11 +258,7 @@ final class DisplayEngine: @unchecked Sendable {
                 } else {
                     switch set {
                     case .systemMonitor:
-                        if let image = monitorRenderer.render() {
-                            jpeg = JPEGEncoder.encode(image, brightness: bright, rotate: rotate)
-                        } else {
-                            jpeg = nil
-                        }
+                        jpeg = monitorRenderer.renderJPEG(brightness: bright, rotate: rotate)
                     }
                 }
 

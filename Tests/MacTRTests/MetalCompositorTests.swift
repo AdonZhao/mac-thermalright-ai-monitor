@@ -1,0 +1,234 @@
+// MetalCompositorTests.swift — verifies that the Metal GPU compute compositor
+// matches the CPU CoreGraphics `renderScene` path across layouts, brightness
+// levels, 180° rotation, and produces valid 1920×480 JPEG output.
+
+import CoreGraphics
+import Foundation
+import ImageIO
+import Metal
+import Testing
+
+@testable import MacTR
+
+private let metalT0 = 1_700_000_000.25
+
+private func makeCPUContext() -> CGContext? {
+    let w = Layout.width, h = Layout.height
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    ctx.translateBy(x: 0, y: CGFloat(h))
+    ctx.scaleBy(x: 1, y: -1)
+    return ctx
+}
+
+private func readRGB(_ image: CGImage) -> [UInt8] {
+    let w = image.width, h = image.height
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let ptr = ctx.data
+    else { return [] }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let buf = UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self),
+                                  count: w * h * 4)
+    return Array(buf)
+}
+
+private func rotate180(_ image: CGImage) -> CGImage? {
+    let w = image.width, h = image.height
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    ctx.translateBy(x: CGFloat(w), y: CGFloat(h))
+    ctx.scaleBy(x: -1, y: -1)
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage()
+}
+
+private struct MetalDiff: CustomStringConvertible {
+    var worst = 0
+    var loose = 0     // channels differing by > 4
+    var significant = 0 // channels differing by > 24
+    var total = 0
+    var bbox: (minX: Int, minY: Int, maxX: Int, maxY: Int)?
+
+    var description: String {
+        let box = bbox.map { "x\($0.minX)-\($0.maxX) y\($0.minY)-\($0.maxY)" } ?? "none"
+        return "worst=\(worst) loose(>4)=\(loose)/\(total) sig(>24)=\(significant) box=\(box)"
+    }
+
+    var acceptable: Bool {
+        // Bilinear Pikachu resampling & SDF AA edges can differ on sparse edge
+        // pixels, while structural/alignment/color bugs affect large regions.
+        total > 0
+            && Double(loose) / Double(total) <= 0.01
+            && Double(significant) / Double(total) <= 0.002
+    }
+}
+
+private func compareImages(_ a: CGImage, _ b: CGImage) -> MetalDiff {
+    let pa = readRGB(a)
+    let pb = readRGB(b)
+    var d = MetalDiff()
+    guard pa.count == pb.count, !pa.isEmpty else { return d }
+    d.total = pa.count * 3 / 4
+    var px = 0
+    var i = 0
+    while i < pa.count {
+        for c in 0..<3 {
+            let delta = abs(Int(pa[i + c]) - Int(pb[i + c]))
+            d.worst = max(d.worst, delta)
+            if delta > 4 {
+                d.loose += 1
+                let x = px % Layout.width, y = px / Layout.width
+                if let box = d.bbox {
+                    d.bbox = (min(box.minX, x), min(box.minY, y),
+                              max(box.maxX, x), max(box.maxY, y))
+                } else {
+                    d.bbox = (x, y, x, y)
+                }
+            }
+            if delta > 24 {
+                d.significant += 1
+            }
+        }
+        px += 1
+        i += 4
+    }
+    return d
+}
+
+private func makeMetalSnapshot() -> DashboardSnapshot {
+    DashboardSnapshot(
+        cpu: CPUSnapshot(perCore: [15, 42, 68, 84], total: 62,
+                         loadAvg: (2.1, 2.5, 2.0), pCoreCount: 2),
+        mem: MemorySnapshot(total: 32 << 30, active: 9 << 30, wired: 3 << 30,
+                            compressed: 2 << 30, available: 18 << 30,
+                            swapUsed: 512 << 20, swapTotal: 4 << 30,
+                            swapInPerSec: 120_000, swapOutPerSec: 45_000,
+                            swapAvailable: true, pressure: 1),
+        gpu: GPUSnapshot(name: "Apple M4 Pro", cores: 20, deviceUtil: 42,
+                         rendererUtil: 38, tilerUtil: 21, memUsedMB: 2150, memAllocMB: 8192),
+        disk: DiskSnapshot(totalGB: 1000, usedGB: 542, freeGB: 458),
+        diskIO: DiskIOSnapshot(readBytesPerSec: 84_500_000, writeBytesPerSec: 23_200_000),
+        net: NetworkSnapshot(rxBytesPerSec: 14_800_000, txBytesPerSec: 2_350_000),
+        battery: BatterySnapshot(percent: 87, isCharging: true, isPresent: true),
+        temp: TemperatureSnapshot(cpuTemp: 52, gpuTemp: 45, thermalState: 0),
+        sys: SystemSnapshot(uptimeSeconds: 100_000, processCount: 412),
+        agents: AgentsSnapshot(
+            claude: AgentUsage(available: true, todayInputTokens: 2_345_678, todayOutputTokens: 98_765,
+                               secondsSinceActive: 5, project: "MacTR",
+                               activity: "正在重构 Metal GPU 合成管线。",
+                               isWorking: true, model: "claude-sonnet-4-5",
+                               stepCurrent: 2, stepTotal: 4),
+            codex: AgentUsage(available: true, todayInputTokens: 555_555, todayOutputTokens: 44_444,
+                              secondsSinceActive: 30, project: "web-service",
+                              activity: "等待确认权限请求",
+                              quotaUsedPercent: 40,
+                              quotaResetsAt: Date(timeIntervalSince1970: metalT0 + 7200),
+                              needsAttention: true, waitingFor: "permission prompt",
+                              model: "gpt-5.6-sol", stepCurrent: 3, stepTotal: 6)),
+        netRxHistory: [1_000_000, 5_000_000, 14_800_000],
+        netTxHistory: [500_000, 1_000_000, 2_350_000],
+        diskReadHistory: [10_000_000, 84_500_000],
+        diskWriteHistory: [5_000_000, 23_200_000],
+        swapInHistory: [0, 120_000],
+        swapOutHistory: [0, 45_000])
+}
+
+@Suite(.serialized) struct MetalCompositorTests {
+
+    @Test("Metal compositor matches CPU renderScene across all presets and mascot toggle")
+    func metalMatchesCPUAcrossPresets() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+
+        let renderer = MonitorRenderer()
+        let snapshot = makeMetalSnapshot()
+
+        var layouts = LayoutPreset.allCases.map(\.layout)
+        layouts.append(DashboardLayout(slots: [
+            PanelSlot(kind: .cpu, width: .compact),
+            PanelSlot(kind: .memory, width: .compact),
+            PanelSlot(kind: .codex, width: .wide),
+            PanelSlot(kind: .clock, width: .compact),
+        ], showMascots: true))
+        var noMascots = LayoutPreset.codexFocus.layout
+        noMascots.showMascots = false
+        layouts.append(noMascots)
+
+        for layout in layouts {
+            let cpuCtx = try #require(makeCPUContext())
+            renderer.renderScene(cpuCtx, snapshot: snapshot, layout: layout, t: metalT0)
+            let cpuImg = try #require(cpuCtx.makeImage())
+            let gpuImg = try #require(renderer.renderMetalFrameForTesting(
+                snapshot: snapshot, layout: layout, t: metalT0, brightness: 1, rotate: false))
+
+            let diff = compareImages(cpuImg, gpuImg)
+            #expect(diff.acceptable, Comment(rawValue: "\(layout.summary): \(diff)"))
+        }
+    }
+
+    @Test("Metal brightness LUT matches CPU applyBrightness at levels 5 and 8")
+    func metalBrightnessMatchesCPU() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+
+        let renderer = MonitorRenderer()
+        let snapshot = makeMetalSnapshot()
+        let layout = LayoutPreset.codexFocus.layout
+
+        let cpuCtx = try #require(makeCPUContext())
+        renderer.renderScene(cpuCtx, snapshot: snapshot, layout: layout, t: metalT0)
+        let baseImg = try #require(cpuCtx.makeImage())
+
+        for level in [5, 8] {
+            let cpuBright = try #require(JPEGEncoder.applyBrightness(baseImg, level: level))
+            let gpuBright = try #require(renderer.renderMetalFrameForTesting(
+                snapshot: snapshot, layout: layout, t: metalT0, brightness: level, rotate: false))
+            let diff = compareImages(cpuBright, gpuBright)
+            #expect(diff.acceptable, Comment(rawValue: "brightness=\(level): \(diff)"))
+        }
+    }
+
+    @Test("Metal 180-degree rotation matches CPU rotation")
+    func metalRotationMatchesCPU() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+
+        let renderer = MonitorRenderer()
+        let snapshot = makeMetalSnapshot()
+        let layout = LayoutPreset.defaultDual.layout
+
+        let cpuCtx = try #require(makeCPUContext())
+        renderer.renderScene(cpuCtx, snapshot: snapshot, layout: layout, t: metalT0)
+        let baseImg = try #require(cpuCtx.makeImage())
+        let cpuRot = try #require(rotate180(baseImg))
+        let gpuRot = try #require(renderer.renderMetalFrameForTesting(
+            snapshot: snapshot, layout: layout, t: metalT0, brightness: 1, rotate: true))
+
+        let diff = compareImages(cpuRot, gpuRot)
+        #expect(diff.acceptable, Comment(rawValue: "rotate=true: \(diff)"))
+    }
+
+    @Test("Metal renderToJPEG produces valid 1920x480 JPEG data")
+    func metalProducesValidJPEG() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+
+        let renderer = MonitorRenderer()
+        let snapshot = makeMetalSnapshot()
+        let layout = LayoutPreset.codexFocus.layout
+
+        let jpeg = try #require(renderer.renderMetalJPEGForTesting(
+            snapshot: snapshot, layout: layout, t: metalT0, brightness: 5, rotate: false))
+        #expect(jpeg.count > 10_000)
+
+        let src = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(decoded.width == Layout.width)
+        #expect(decoded.height == Layout.height)
+    }
+}

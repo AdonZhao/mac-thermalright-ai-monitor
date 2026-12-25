@@ -10,21 +10,23 @@ struct DisplaySettings: Equatable, Sendable {
     var rotateDisplay: Bool
     var brightness: Int
     var refreshInterval: Double
+    var animationFPS: Int
     var night: NightSchedule
     var layout: DashboardLayout
 
     init(rotateDisplay: Bool, brightness: Int, refreshInterval: Double,
-         night: NightSchedule, layout: DashboardLayout = .default) {
+         animationFPS: Int = 15, night: NightSchedule, layout: DashboardLayout = .default) {
         self.rotateDisplay = rotateDisplay
         self.brightness = brightness
         self.refreshInterval = refreshInterval
+        self.animationFPS = animationFPS
         self.night = night
         self.layout = layout
     }
 
     static let `default` = DisplaySettings(
         rotateDisplay: false, brightness: 5, refreshInterval: 0.5,
-        night: .default, layout: .default)
+        animationFPS: 15, night: .default, layout: .default)
 }
 
 /// One refresh interval the Settings picker offers.
@@ -33,6 +35,14 @@ struct RefreshChoice: Identifiable, Sendable {
     let label: String
 
     var id: Double { seconds }
+}
+
+/// One animation frame-rate cap the Settings picker offers (`0` = disabled).
+struct AnimationFPSChoice: Identifiable, Sendable {
+    let fps: Int
+    let label: String
+
+    var id: Int { fps }
 }
 
 struct Preferences {
@@ -51,6 +61,16 @@ struct Preferences {
         RefreshChoice(seconds: 2.0, label: "2.0s"),
     ]
 
+    /// Animation frame-rate choices offered when an agent or high CPU animates
+    /// the display (`0` disables high-refresh mode and stays on the idle interval).
+    static let animationFPSChoices: [AnimationFPSChoice] = [
+        AnimationFPSChoice(fps: 15, label: "15 fps (default)"),
+        AnimationFPSChoice(fps: 10, label: "10 fps"),
+        AnimationFPSChoice(fps: 8, label: "8 fps"),
+        AnimationFPSChoice(fps: 5, label: "5 fps"),
+        AnimationFPSChoice(fps: 0, label: "Off (use idle interval)"),
+    ]
+
     static let brightnessRange = 1...10
 
     /// `brightnessRange` as the `Double` range a `Slider` wants, so the slider
@@ -65,6 +85,7 @@ struct Preferences {
         static let rotateDisplay = "display.rotate"
         static let brightness = "display.brightness"
         static let refreshInterval = "display.refreshInterval"
+        static let animationFPS = "display.animationFPS"
         static let nightEnabled = "display.night.enabled"
         static let nightStartMinute = "display.night.startMinute"
         static let nightEndMinute = "display.night.endMinute"
@@ -97,6 +118,8 @@ struct Preferences {
             brightness: Self.validBrightness(read(Key.brightness, or: LegacyKey.brightness)),
             refreshInterval: Self.validInterval(
                 read(Key.refreshInterval, or: LegacyKey.refreshInterval)),
+            animationFPS: Self.validAnimationFPS(
+                store.object(forKey: Key.animationFPS) as? Int),
             night: NightSchedule(
                 enabled: store.object(forKey: Key.nightEnabled) as? Bool
                     ?? NightSchedule.default.enabled,
@@ -113,6 +136,7 @@ struct Preferences {
         store.set(settings.rotateDisplay, forKey: Key.rotateDisplay)
         store.set(Self.validBrightness(settings.brightness), forKey: Key.brightness)
         store.set(Self.validInterval(settings.refreshInterval), forKey: Key.refreshInterval)
+        store.set(Self.validAnimationFPS(settings.animationFPS), forKey: Key.animationFPS)
         store.set(settings.night.enabled, forKey: Key.nightEnabled)
         store.set(Self.validMinute(settings.night.startMinute,
                                    default: NightSchedule.default.startMinute),
@@ -158,6 +182,13 @@ struct Preferences {
     private static func validInterval(_ raw: Double?) -> Double {
         guard let raw, refreshIntervalChoices.contains(where: { $0.seconds == raw }) else {
             return DisplaySettings.default.refreshInterval
+        }
+        return raw
+    }
+
+    private static func validAnimationFPS(_ raw: Int?) -> Int {
+        guard let raw, animationFPSChoices.contains(where: { $0.fps == raw }) else {
+            return DisplaySettings.default.animationFPS
         }
         return raw
     }

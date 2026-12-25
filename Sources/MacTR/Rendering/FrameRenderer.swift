@@ -66,16 +66,22 @@ enum JPEGEncoder {
         }
 
         // Encode to JPEG with quality reduction loop
+        return encodePreprocessed(finalImage, maxBytes: maxBytes)
+    }
+
+    /// Encode an already-oriented, brightness-adjusted CGImage to JPEG with
+    /// progressive quality reduction if the output exceeds `maxBytes`.
+    static func encodePreprocessed(_ image: CGImage, maxBytes: Int = 650_000) -> Data? {
         var quality = 0.9
         while quality > 0.3 {
-            if let data = jpegData(from: finalImage, quality: quality) {
+            if let data = jpegData(from: image, quality: quality) {
                 if data.count <= maxBytes || quality <= 0.3 {
                     return data
                 }
             }
             quality -= 0.05
         }
-        return jpegData(from: finalImage, quality: 0.3)
+        return jpegData(from: image, quality: 0.3)
     }
 
     private static func jpegData(from image: CGImage, quality: Double) -> Data? {
@@ -127,7 +133,7 @@ enum JPEGEncoder {
 
         // Tables apply to bytes in memory order — RGBA here, so the brightness
         // curve goes on the first three and alpha keeps the identity table.
-        let lut = brightnessLUT(level: level)
+        let lut = brightnessLUTUnlocked(level: level)
         let flags = vImage_Flags(kvImageDoNotTile)
         var dstBuffer = vImage_Buffer(data: dstData, height: vImagePixelCount(h),
                                       width: vImagePixelCount(w), rowBytes: ctx.bytesPerRow)
@@ -170,7 +176,15 @@ enum JPEGEncoder {
     // Guarded by brightnessLock, like brightnessCtx
     nonisolated(unsafe) private static var brightnessLUTs: [Int: [UInt8]] = [:]
 
-    private static func brightnessLUT(level: Int) -> [UInt8] {
+    /// Thread-safe accessor for the 256-entry sRGB→linear→sRGB brightness LUT,
+    /// shared with `MetalFrameCompositor` so GPU and CPU brightness match bit-for-bit.
+    static func brightnessLUT(level: Int) -> [UInt8] {
+        brightnessLock.lock()
+        defer { brightnessLock.unlock() }
+        return brightnessLUTUnlocked(level: level)
+    }
+
+    private static func brightnessLUTUnlocked(level: Int) -> [UInt8] {
         if let hit = brightnessLUTs[level] { return hit }
         let factor = Double(Brightness.factor(for: level))
         func decode(_ c: Double) -> Double {

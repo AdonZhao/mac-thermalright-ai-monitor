@@ -50,9 +50,9 @@ struct SettingsView: View {
             }
 
             Section("Refresh") {
-                // Built from Preferences' own list: an option offered here is
-                // therefore always one load() will accept back.
-                Picker("Interval", selection: $state.refreshInterval) {
+                // Built from Preferences' own lists: options offered here are
+                // therefore always ones load() will accept back.
+                Picker("Idle Interval", selection: $state.refreshInterval) {
                     ForEach(Preferences.refreshIntervalChoices) { choice in
                         Text(choice.label).tag(choice.seconds)
                     }
@@ -60,6 +60,19 @@ struct SettingsView: View {
                 .onChange(of: state.refreshInterval) {
                     state.applySettings()
                 }
+
+                Picker("Animation FPS", selection: $state.animationFPS) {
+                    ForEach(Preferences.animationFPSChoices) { choice in
+                        Text(choice.label).tag(choice.fps)
+                    }
+                }
+                .onChange(of: state.animationFPS) {
+                    state.applySettings()
+                }
+
+                Text("Used while an AI agent is active or CPU load animates mascots. Lower values reduce CPU usage.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

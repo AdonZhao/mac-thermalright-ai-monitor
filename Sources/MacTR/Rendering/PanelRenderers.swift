@@ -198,9 +198,45 @@ extension MonitorRenderer {
                   font: lFont, color: Color.textS)
     }
 
-    func renderCPUPanelAnimated(_ ctx: CGContext, frame: PanelFrame, cpuTotal: Double,
-                                agentsBusy: Bool, showMascot: Bool, t: Double) {
-        guard showMascot, let pika = PikachuAsset.image else { return }
+    // MARK: - Shared animation geometry (used by both CPU & Metal paths)
+
+    struct BoltSegment {
+        let x0: Float
+        let y0: Float
+        let x1: Float
+        let y1: Float
+        let halfWidth: Float
+    }
+
+    struct PikachuAnimParams {
+        let rect: CGRect
+        let flipX: Bool
+        let bolts: [BoltSegment]
+    }
+
+    struct AgentTintParams {
+        let rect: CGRect
+        let cornerRadius: CGFloat
+        let accent: (r: Float, g: Float, b: Float)
+        let fillAlpha: Float
+        let borderAlpha: Float
+        let borderWidth: Float
+    }
+
+    struct BongoOverlayParams {
+        let cx: Int
+        let baseY: Int
+        let state: Int // 0 = idle, 1 = tapA (phase true), 2 = tapB (phase false)
+    }
+
+    struct ClockOverlayParams {
+        let cx: Int
+        let y: Int
+        let fontSize: CGFloat
+    }
+
+    func pikachuAnimParams(frame: PanelFrame, cpuTotal: Double,
+                           agentsBusy: Bool, t: Double) -> PikachuAnimParams {
         let compact = frame.w < 360
         let size: CGFloat = compact ? 120 : 132
         let gcx = CGFloat(frame.x + (compact ? 90 : 100))
@@ -212,32 +248,115 @@ extension MonitorRenderer {
             rect.origin.y -= hop
             flip = Int(t * 2) % 4 >= 2
         }
-        drawElectricity(ctx, around: rect, intensity: cpuTotal, t: t)
-        drawImageUpright(ctx, pika, in: rect, flipX: flip)
-    }
 
-    private func drawElectricity(_ ctx: CGContext, around rect: CGRect,
-                                 intensity: Double, t: Double) {
-        let level = min(max(intensity / 100, 0), 1)
-        let yellow = CGColor(red: 1.0, green: 0.9, blue: 0.15, alpha: 1)
-        let bolts = 2 + Int(level * 6)
-        ctx.setStrokeColor(yellow); ctx.setLineCap(.round); ctx.setLineJoin(.round)
-        for i in 0..<bolts {
+        let level = min(max(cpuTotal / 100, 0), 1)
+        let boltCount = 2 + Int(level * 6)
+        let halfWidth = Float((1.6 + CGFloat(level) * 1.2) * 0.5)
+        let len = CGFloat(9 + level * 15)
+        let jag = CGFloat(4 + level * 3)
+        var segments: [BoltSegment] = []
+        segments.reserveCapacity(boltCount * 3)
+
+        for i in 0..<boltCount {
             if (Int(t * 14) + i * 5) % 3 == 0 { continue }
-            let ang = Double(i) / Double(bolts) * 2 * .pi + t * 0.7
+            let ang = Double(i) / Double(boltCount) * 2 * .pi + t * 0.7
             let ax = rect.midX + CGFloat(cos(ang)) * rect.width * 0.44
             let ay = rect.midY + CGFloat(sin(ang)) * rect.height * 0.42
-            let len = CGFloat(9 + level * 15)
             let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
             let nx = -dy, ny = dx
-            ctx.setLineWidth(1.6 + CGFloat(level) * 1.2)
-            let jag = 4 + level * 3
-            ctx.move(to: CGPoint(x: ax, y: ay))
-            ctx.addLine(to: CGPoint(x: ax + dx * len * 0.4 + nx * CGFloat(jag),
-                                    y: ay + dy * len * 0.4 + ny * CGFloat(jag)))
-            ctx.addLine(to: CGPoint(x: ax + dx * len * 0.7 - nx * CGFloat(jag),
-                                    y: ay + dy * len * 0.7 - ny * CGFloat(jag)))
-            ctx.addLine(to: CGPoint(x: ax + dx * len, y: ay + dy * len))
+            let p1x = ax + dx * len * 0.4 + nx * jag
+            let p1y = ay + dy * len * 0.4 + ny * jag
+            let p2x = ax + dx * len * 0.7 - nx * jag
+            let p2y = ay + dy * len * 0.7 - ny * jag
+            let p3x = ax + dx * len
+            let p3y = ay + dy * len
+            segments.append(BoltSegment(x0: Float(ax), y0: Float(ay), x1: Float(p1x), y1: Float(p1y), halfWidth: halfWidth))
+            segments.append(BoltSegment(x0: Float(p1x), y0: Float(p1y), x1: Float(p2x), y1: Float(p2y), halfWidth: halfWidth))
+            segments.append(BoltSegment(x0: Float(p2x), y0: Float(p2y), x1: Float(p3x), y1: Float(p3y), halfWidth: halfWidth))
+        }
+        return PikachuAnimParams(rect: rect, flipX: flip, bolts: segments)
+    }
+
+    func agentTintParams(frame: PanelFrame, kind: AgentKind,
+                         usage: AgentUsage, t: Double) -> AgentTintParams {
+        let rgb = (kind == .claude ? PanelKind.claude : PanelKind.codex).accentRGB
+        let bgRect = CGRect(x: CGFloat(frame.x + 6), y: CGFloat(frame.y + 8),
+                            width: CGFloat(frame.w - 12), height: CGFloat(frame.h - 14))
+        let base: Float = kind == .claude ? 0.09 : 0.08
+        let blinkOn = Int(t * 2) % 2 == 0
+        let phase = t.truncatingRemainder(dividingBy: 5) / 5
+        let breath = Float(phase < 0.5 ? phase * 2 : (1 - phase) * 2)
+
+        let fillAlpha: Float
+        let borderAlpha: Float
+        let borderWidth: Float
+        if usage.needsAttention {
+            fillAlpha = blinkOn ? 0.36 : 0.10
+            borderAlpha = blinkOn ? 0.90 : 0.25
+            borderWidth = 2.0
+        } else if usage.isWorking {
+            fillAlpha = base + 0.13 * breath
+            borderAlpha = 0.12 + 0.28 * breath
+            borderWidth = 1.5
+        } else {
+            fillAlpha = base
+            borderAlpha = 0
+            borderWidth = 0
+        }
+        return AgentTintParams(
+            rect: bgRect, cornerRadius: 12,
+            accent: (r: Float(rgb.r), g: Float(rgb.g), b: Float(rgb.b)),
+            fillAlpha: fillAlpha, borderAlpha: borderAlpha, borderWidth: borderWidth)
+    }
+
+    func bongoOverlayParams(frame: PanelFrame, kind: PanelKind,
+                            agentsBusy: Bool, t: Double) -> BongoOverlayParams {
+        let dividerY = frame.y + frame.h - 116
+        let cx: Int
+        if kind == .clock {
+            cx = frame.x + frame.w / 2
+        } else {
+            cx = frame.x + (frame.w < 360 ? 86 : 96)
+        }
+        let state: Int
+        if agentsBusy {
+            state = (Int(t * 5) % 2 == 0) ? 1 : 2
+        } else {
+            state = 0
+        }
+        return BongoOverlayParams(cx: cx, baseY: dividerY, state: state)
+    }
+
+    func clockOverlayParams(frame: PanelFrame, kind: PanelKind) -> ClockOverlayParams {
+        let dividerY = frame.y + frame.h - 116
+        if kind == .clock {
+            let fontSize: CGFloat = frame.w >= 460 ? 78 : (frame.w < 340 ? 58 : 66)
+            let yOffset = frame.w >= 460 ? 22 : 30
+            return ClockOverlayParams(cx: frame.x + frame.w / 2, y: dividerY + yOffset, fontSize: fontSize)
+        } else {
+            let fontSize: CGFloat = frame.w < 360 ? 58 : 66
+            return ClockOverlayParams(cx: frame.x + frame.w / 2, y: dividerY + 30, fontSize: fontSize)
+        }
+    }
+
+    func renderCPUPanelAnimated(_ ctx: CGContext, frame: PanelFrame, cpuTotal: Double,
+                                agentsBusy: Bool, showMascot: Bool, t: Double) {
+        guard showMascot, let pika = PikachuAsset.image else { return }
+        let params = pikachuAnimParams(frame: frame, cpuTotal: cpuTotal, agentsBusy: agentsBusy, t: t)
+        drawElectricity(ctx, segments: params.bolts)
+        drawImageUpright(ctx, pika, in: params.rect, flipX: params.flipX)
+    }
+
+    private func drawElectricity(_ ctx: CGContext, segments: [BoltSegment]) {
+        guard !segments.isEmpty else { return }
+        let yellow = CGColor(red: 1.0, green: 0.9, blue: 0.15, alpha: 1)
+        ctx.setStrokeColor(yellow)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        for seg in segments {
+            ctx.setLineWidth(CGFloat(seg.halfWidth * 2))
+            ctx.move(to: CGPoint(x: CGFloat(seg.x0), y: CGFloat(seg.y0)))
+            ctx.addLine(to: CGPoint(x: CGFloat(seg.x1), y: CGFloat(seg.y1)))
             ctx.strokePath()
         }
     }
@@ -371,19 +490,15 @@ extension MonitorRenderer {
                                    agentsBusy: Bool, hasSeparateClock: Bool,
                                    showMascot: Bool, t: Double) {
         guard !hasSeparateClock else { return }
-        let x = frame.x, y = frame.y, w = frame.w, h = frame.h
-        let compact = w < 360
-        let dividerY = y + h - 116
-
         if showMascot {
-            let tapPhase = Int(t * 5) % 2 == 0
-            drawBongoCat(ctx, cx: x + (compact ? 86 : 96), baseY: dividerY,
-                         tapping: agentsBusy, phase: tapPhase)
+            let bongo = bongoOverlayParams(frame: frame, kind: .memory, agentsBusy: agentsBusy, t: t)
+            drawBongoCat(ctx, cx: bongo.cx, baseY: bongo.baseY,
+                         tapping: bongo.state != 0, phase: bongo.state == 1)
         }
-
+        let clock = clockOverlayParams(frame: frame, kind: .memory)
         Draw.centeredText(ctx, clockString(t: t),
-                          cx: x + w / 2, y: dividerY + 30,
-                          font: Fonts.system(compact ? 58 : 66, weight: .medium),
+                          cx: clock.cx, y: clock.y,
+                          font: Fonts.system(clock.fontSize, weight: .medium),
                           color: Color.textW)
     }
 
@@ -639,19 +754,15 @@ extension MonitorRenderer {
 
     func renderClockPanelAnimated(_ ctx: CGContext, frame: PanelFrame,
                                   agentsBusy: Bool, showMascot: Bool, t: Double) {
-        let x = frame.x, y = frame.y, w = frame.w, h = frame.h
-        let dividerY = y + h - 116
-
         if showMascot {
-            let tapPhase = Int(t * 5) % 2 == 0
-            drawBongoCat(ctx, cx: x + w / 2, baseY: dividerY,
-                         tapping: agentsBusy, phase: tapPhase)
+            let bongo = bongoOverlayParams(frame: frame, kind: .clock, agentsBusy: agentsBusy, t: t)
+            drawBongoCat(ctx, cx: bongo.cx, baseY: bongo.baseY,
+                         tapping: bongo.state != 0, phase: bongo.state == 1)
         }
-
-        let clockSize: CGFloat = w >= 460 ? 78 : (w < 340 ? 58 : 66)
+        let clock = clockOverlayParams(frame: frame, kind: .clock)
         Draw.centeredText(ctx, clockString(t: t),
-                          cx: x + w / 2, y: dividerY + (w >= 460 ? 22 : 30),
-                          font: Fonts.system(clockSize, weight: .medium),
+                          cx: clock.cx, y: clock.y,
+                          font: Fonts.system(clock.fontSize, weight: .medium),
                           color: Color.textW)
     }
 
@@ -727,31 +838,15 @@ extension MonitorRenderer {
     func renderAgentPanelTint(_ ctx: CGContext, frame: PanelFrame,
                               kind: AgentKind, usage: AgentUsage, t: Double) {
         let accent = accentColor(for: kind == .claude ? .claude : .codex)
-        let bgRect = CGRect(x: CGFloat(frame.x + 6), y: CGFloat(frame.y + 8),
-                            width: CGFloat(frame.w - 12), height: CGFloat(frame.h - 14))
-        let bgPath = CGPath(roundedRect: bgRect, cornerWidth: 12, cornerHeight: 12,
-                            transform: nil)
-        let base: CGFloat = kind == .claude ? 0.09 : 0.08
-        let blinkOn = Int(t * 2) % 2 == 0
-        let phase = t.truncatingRemainder(dividingBy: 5) / 5
-        let breath = CGFloat(phase < 0.5 ? phase * 2 : (1 - phase) * 2)
-        var bgAlpha = base
-        if usage.needsAttention {
-            bgAlpha = blinkOn ? 0.36 : 0.10
-        } else if usage.isWorking {
-            bgAlpha = base + 0.13 * breath
-        }
-        ctx.setFillColor(accent.copy(alpha: bgAlpha) ?? accent)
+        let params = agentTintParams(frame: frame, kind: kind, usage: usage, t: t)
+        let bgPath = CGPath(roundedRect: params.rect, cornerWidth: params.cornerRadius,
+                            cornerHeight: params.cornerRadius, transform: nil)
+        ctx.setFillColor(accent.copy(alpha: CGFloat(params.fillAlpha)) ?? accent)
         ctx.addPath(bgPath)
         ctx.fillPath()
-        if usage.needsAttention {
-            ctx.setStrokeColor(accent.copy(alpha: blinkOn ? 0.9 : 0.25) ?? accent)
-            ctx.setLineWidth(2)
-            ctx.addPath(bgPath)
-            ctx.strokePath()
-        } else if usage.isWorking {
-            ctx.setStrokeColor(accent.copy(alpha: 0.12 + 0.28 * breath) ?? accent)
-            ctx.setLineWidth(1.5)
+        if params.borderWidth > 0 && params.borderAlpha > 0 {
+            ctx.setStrokeColor(accent.copy(alpha: CGFloat(params.borderAlpha)) ?? accent)
+            ctx.setLineWidth(CGFloat(params.borderWidth))
             ctx.addPath(bgPath)
             ctx.strokePath()
         }

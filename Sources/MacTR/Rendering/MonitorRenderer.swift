@@ -181,6 +181,13 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     private(set) var staticLayerRebuilds = 0
     private(set) var columnsRebuilds = 0
 
+    // Optional GPU compositor (guarded by `renderMutex`). Falls back to CPU
+    // CoreGraphics composition if Metal is unavailable.
+    private var metalCompositor: MetalFrameCompositor?
+    private var metalInitAttempted = false
+    private var metalStaticUploaded = false
+    private var metalColumnsUploaded = false
+
     // Shared date/clock formatting. Locked because render() (USB queue) and
     // renderScene() (main-thread preview) both format.
     private let formatterLock = NSLock()
@@ -770,6 +777,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
         cachedStaticKey = key
         staticLayerRebuilds += 1
+        metalStaticUploaded = false
     }
 
     private func rebuildColumns(agentFrames: [PanelFrame], agents: AgentsSnapshot,
@@ -792,6 +800,262 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
         cachedColumnsKey = key
         columnsRebuilds += 1
+        metalColumnsUploaded = false
+    }
+
+    // MARK: - Metal GPU Compositor Path
+
+    private func ensureMetalCompositor() -> MetalFrameCompositor? {
+        if !metalInitAttempted {
+            metalInitAttempted = true
+            metalCompositor = MetalFrameCompositor { [weak self] ctx, cx, baseY, tapping, phase in
+                self?.drawBongoCat(ctx, cx: cx, baseY: baseY, tapping: tapping, phase: phase)
+            }
+            if metalCompositor == nil {
+                log("[Metal] Unavailable — falling back to CPU composition")
+            }
+        }
+        return metalCompositor
+    }
+
+    private func prepareMetalLayers(metal: MetalFrameCompositor,
+                                    snapshot: DashboardSnapshot,
+                                    layout: DashboardLayout, t: Double)
+        -> (frames: [PanelFrame], hasColumns: Bool) {
+        let valid = layout.validated()
+        let frames = valid.resolveFrames()
+        let agentFrames = frames.filter { $0.kind.isAgent }
+        let hasSeparateClock = valid.enabledKinds.contains(.clock)
+
+        let staticKey = makeStaticKey(layout: valid, snapshot: snapshot, t: t)
+        if staticKey != cachedStaticKey || staticBase == nil {
+            rebuildStaticBase(frames: frames, snapshot: snapshot,
+                              hasSeparateClock: hasSeparateClock, key: staticKey, t: t)
+        }
+        if !metalStaticUploaded, let sctx = staticCtx, let sdata = sctx.data {
+            metal.uploadStaticBase(bytes: sdata, bytesPerRow: sctx.bytesPerRow)
+            metalStaticUploaded = true
+        }
+
+        let hasColumns = !agentFrames.isEmpty
+        if hasColumns {
+            let columnsKey = ColumnsKey(
+                agentFrames: agentFrames,
+                columns: agentFrames.compactMap { frame in
+                    frame.kind.agentKind.map {
+                        ColumnDisplayKey(kind: $0, usage: snapshot.agents[$0])
+                    }
+                })
+            if columnsKey != cachedColumnsKey || columnsImage == nil {
+                rebuildColumns(agentFrames: agentFrames, agents: snapshot.agents, key: columnsKey)
+            }
+            if !metalColumnsUploaded, let cctx = columnsCtx, let cdata = cctx.data {
+                metal.uploadColumns(bytes: cdata, bytesPerRow: cctx.bytesPerRow)
+                metalColumnsUploaded = true
+            }
+        }
+        return (frames, hasColumns)
+    }
+
+    private static let deviceRGBSpace = CGColorSpaceCreateDeviceRGB()
+
+    /// Convert a `CGColor` (which macOS creates in sRGB by default) into
+    /// `DeviceRGB` so Metal blending matches CoreGraphics bitmap contexts.
+    private static func deviceRGB(_ cgColor: CGColor) -> (Float, Float, Float) {
+        let converted = cgColor.converted(to: deviceRGBSpace, intent: .defaultIntent, options: nil)
+            ?? cgColor
+        let comps = converted.components ?? [0, 0, 0, 1]
+        if comps.count >= 3 {
+            return (Float(comps[0]), Float(comps[1]), Float(comps[2]))
+        }
+        return (Float(comps[0]), Float(comps[0]), Float(comps[0]))
+    }
+
+    private func buildCompositeUniforms(
+        frames: [PanelFrame], snapshot: DashboardSnapshot, layout: DashboardLayout,
+        hasColumns: Bool, t: Double, rotate: Bool, brightness: Int
+    ) -> (uniforms: CompositeUniforms, clock: (text: String, second: Int, fontSize: CGFloat)?) {
+        let valid = layout.validated()
+        let hasSeparateClock = valid.enabledKinds.contains(.clock)
+        let agentsBusy = isAgentsBusy(layout: valid, agents: snapshot.agents)
+
+        var u = CompositeUniforms()
+        u.canvas = SIMD4<Int32>(Int32(Layout.width), Int32(Layout.height),
+                                rotate ? 1 : 0, brightness > 1 ? 1 : 0)
+
+        var tintIdx = 0
+        var hasPikachu = false
+        var boltCount = 0
+        var hasBongo = false
+        var bongoState = 0
+        var clockSpec: (text: String, second: Int, fontSize: CGFloat)?
+
+        for frame in frames {
+            if let agentKind = frame.kind.agentKind, tintIdx < CompositeUniforms.maxTints {
+                let tp = agentTintParams(frame: frame, kind: agentKind,
+                                         usage: snapshot.agents[agentKind], t: t)
+                let (ar, ag, ab) = Self.deviceRGB(accentColor(for: agentKind == .claude ? .claude : .codex))
+                u.setTint(at: tintIdx, TintUniform(
+                    rect: SIMD4<Float>(Float(tp.rect.origin.x), Float(tp.rect.origin.y),
+                                       Float(tp.rect.width), Float(tp.rect.height)),
+                    fillColor: SIMD4<Float>(ar, ag, ab, tp.fillAlpha),
+                    borderColor: SIMD4<Float>(ar, ag, ab, tp.borderAlpha),
+                    params: SIMD4<Float>(Float(tp.cornerRadius), tp.borderWidth, 0, 0)))
+                tintIdx += 1
+            }
+
+            if frame.kind == .cpu, valid.showMascots {
+                let p = pikachuAnimParams(frame: frame, cpuTotal: snapshot.cpu?.total ?? 0,
+                                          agentsBusy: agentsBusy, t: t)
+                hasPikachu = true
+                u.pikachuRect = SIMD4<Float>(Float(p.rect.origin.x), Float(p.rect.origin.y),
+                                             Float(p.rect.width), Float(p.rect.height))
+                u.flags.w = p.flipX ? 1 : 0
+
+                var minX = Float(p.rect.minX), minY = Float(p.rect.minY)
+                var maxX = Float(p.rect.maxX), maxY = Float(p.rect.maxY)
+                for seg in p.bolts.prefix(CompositeUniforms.maxBolts) {
+                    u.setBolt(at: boltCount, BoltSegmentUniform(
+                        pts: SIMD4<Float>(seg.x0, seg.y0, seg.x1, seg.y1),
+                        params: SIMD4<Float>(seg.halfWidth, 0, 0, 0)))
+                    let pad = seg.halfWidth + 2
+                    minX = min(minX, min(seg.x0, seg.x1) - pad)
+                    minY = min(minY, min(seg.y0, seg.y1) - pad)
+                    maxX = max(maxX, max(seg.x0, seg.x1) + pad)
+                    maxY = max(maxY, max(seg.y0, seg.y1) + pad)
+                    boltCount += 1
+                }
+                u.pikachuBBox = SIMD4<Float>(minX, minY, maxX, maxY)
+            }
+
+            if (frame.kind == .memory && !hasSeparateClock) || frame.kind == .clock {
+                if valid.showMascots {
+                    let b = bongoOverlayParams(frame: frame, kind: frame.kind,
+                                               agentsBusy: agentsBusy, t: t)
+                    hasBongo = true
+                    bongoState = b.state
+                    u.bongoRect = SIMD4<Float>(
+                        Float(b.cx - MetalFrameCompositor.bongoAnchorCX),
+                        Float(b.baseY - MetalFrameCompositor.bongoAnchorBaseY),
+                        Float(MetalFrameCompositor.bongoWidth),
+                        Float(MetalFrameCompositor.bongoHeight))
+                }
+                let c = clockOverlayParams(frame: frame, kind: frame.kind)
+                let text = clockString(t: t)
+                clockSpec = (text: text, second: Int(t), fontSize: c.fontSize)
+                u.clockRect = SIMD4<Float>(
+                    Float(c.cx - MetalFrameCompositor.clockWidth / 2),
+                    Float(c.y),
+                    Float(MetalFrameCompositor.clockWidth),
+                    Float(MetalFrameCompositor.clockHeight))
+            }
+        }
+
+        u.counts = SIMD4<Int32>(Int32(tintIdx), hasColumns ? 1 : 0,
+                                hasPikachu ? 1 : 0, Int32(boltCount))
+        u.flags.x = hasBongo ? 1 : 0
+        u.flags.y = Int32(bongoState)
+        u.flags.z = clockSpec != nil ? 1 : 0
+        return (u, clockSpec)
+    }
+
+    private func fetchCurrentFrameState() -> (DashboardLayout, DashboardSnapshot)? {
+        let layout: DashboardLayout
+        var snapshot: DashboardSnapshot
+        if demoMode {
+            lock.lock()
+            layout = _layout
+            lock.unlock()
+            snapshot = demoSnapshot()
+        } else {
+            lock.lock()
+            layout = _layout
+            snapshot = _snapshot
+            lock.unlock()
+
+            let kinds = layout.enabledKinds
+            let hasAny = (!kinds.contains(.cpu) || snapshot.cpu != nil)
+                && (!kinds.contains(.memory) || snapshot.mem != nil)
+            if !hasAny { return nil }
+        }
+
+        if let until = testFlashUntil, Date() < until {
+            snapshot.agents = AgentsSnapshot(
+                claude: withAttention(snapshot.agents.claude),
+                codex: withAttention(snapshot.agents.codex))
+        }
+        return (layout, snapshot)
+    }
+
+    /// Preferred frame loop entry point: composites on GPU via Metal directly
+    /// into an opaque RGBX shared buffer and encodes JPEG with zero extra copies.
+    /// Falls back transparently to CPU CoreGraphics if Metal is unavailable.
+    func renderJPEG(brightness: Int, rotate: Bool) -> Data? {
+        renderMutex.lock()
+        defer { renderMutex.unlock() }
+
+        guard let (layout, snapshot) = fetchCurrentFrameState() else { return nil }
+        let t = Date().timeIntervalSince1970
+
+        if let metal = ensureMetalCompositor() {
+            let (frames, hasColumns) = prepareMetalLayers(
+                metal: metal, snapshot: snapshot, layout: layout, t: t)
+            let (uniforms, clockSpec) = buildCompositeUniforms(
+                frames: frames, snapshot: snapshot, layout: layout,
+                hasColumns: hasColumns, t: t, rotate: rotate, brightness: brightness)
+            if let clockSpec {
+                metal.updateClockIfNeeded(text: clockSpec.text, second: clockSpec.second,
+                                          fontSize: clockSpec.fontSize)
+            }
+            if let jpeg = metal.renderToJPEG(uniforms: uniforms, brightness: brightness) {
+                return jpeg
+            }
+        }
+
+        // CPU fallback
+        guard let image = renderLockedCPU(snapshot: snapshot, layout: layout, t: t) else {
+            return nil
+        }
+        return JPEGEncoder.encode(image, brightness: brightness, rotate: rotate)
+    }
+
+    /// Internal helper for parity tests comparing Metal GPU output against CPU `renderScene`.
+    func renderMetalFrameForTesting(snapshot: DashboardSnapshot, layout: DashboardLayout,
+                                    t: Double, brightness: Int = 1,
+                                    rotate: Bool = false) -> CGImage? {
+        renderMutex.lock()
+        defer { renderMutex.unlock() }
+
+        guard let metal = ensureMetalCompositor() else { return nil }
+        let (frames, hasColumns) = prepareMetalLayers(
+            metal: metal, snapshot: snapshot, layout: layout, t: t)
+        let (uniforms, clockSpec) = buildCompositeUniforms(
+            frames: frames, snapshot: snapshot, layout: layout,
+            hasColumns: hasColumns, t: t, rotate: rotate, brightness: brightness)
+        if let clockSpec {
+            metal.updateClockIfNeeded(text: clockSpec.text, second: clockSpec.second,
+                                      fontSize: clockSpec.fontSize)
+        }
+        return metal.renderToCGImage(uniforms: uniforms, brightness: brightness)
+    }
+
+    func renderMetalJPEGForTesting(snapshot: DashboardSnapshot, layout: DashboardLayout,
+                                   t: Double, brightness: Int = 1,
+                                   rotate: Bool = false) -> Data? {
+        renderMutex.lock()
+        defer { renderMutex.unlock() }
+
+        guard let metal = ensureMetalCompositor() else { return nil }
+        let (frames, hasColumns) = prepareMetalLayers(
+            metal: metal, snapshot: snapshot, layout: layout, t: t)
+        let (uniforms, clockSpec) = buildCompositeUniforms(
+            frames: frames, snapshot: snapshot, layout: layout,
+            hasColumns: hasColumns, t: t, rotate: rotate, brightness: brightness)
+        if let clockSpec {
+            metal.updateClockIfNeeded(text: clockSpec.text, second: clockSpec.second,
+                                      fontSize: clockSpec.fontSize)
+        }
+        return metal.renderToJPEG(uniforms: uniforms, brightness: brightness)
     }
 
     private static func makeLayerContext() -> CGContext? {
@@ -816,32 +1080,13 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         renderMutex.lock()
         defer { renderMutex.unlock() }
 
-        let layout: DashboardLayout
-        var snapshot: DashboardSnapshot
-        if demoMode {
-            lock.lock()
-            layout = _layout
-            lock.unlock()
-            snapshot = demoSnapshot()
-        } else {
-            lock.lock()
-            layout = _layout
-            snapshot = _snapshot
-            lock.unlock()
+        guard let (layout, snapshot) = fetchCurrentFrameState() else { return nil }
+        return renderLockedCPU(snapshot: snapshot, layout: layout,
+                               t: Date().timeIntervalSince1970)
+    }
 
-            // Wait until the first prime has completed when starting fresh
-            let kinds = layout.enabledKinds
-            let hasAny = (!kinds.contains(.cpu) || snapshot.cpu != nil)
-                && (!kinds.contains(.memory) || snapshot.mem != nil)
-            if !hasAny { return nil }
-        }
-
-        if let until = testFlashUntil, Date() < until {
-            snapshot.agents = AgentsSnapshot(
-                claude: withAttention(snapshot.agents.claude),
-                codex: withAttention(snapshot.agents.codex))
-        }
-
+    private func renderLockedCPU(snapshot: DashboardSnapshot, layout: DashboardLayout,
+                                 t: Double) -> CGImage? {
         let w = Layout.width, h = Layout.height
         if reusableCtx == nil {
             let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -857,8 +1102,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         ctx.translateBy(x: 0, y: CGFloat(h))
         ctx.scaleBy(x: 1, y: -1)
 
-        composeLayeredFrame(ctx, snapshot: snapshot, layout: layout,
-                            t: Date().timeIntervalSince1970)
+        composeLayeredFrame(ctx, snapshot: snapshot, layout: layout, t: t)
 
         let image = ctx.makeImage()
         ctx.restoreGState()
