@@ -308,10 +308,13 @@ private func makeMetalSnapshot() -> DashboardSnapshot {
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
 
-        let full = try #require(encoder.encode(pb, maxBytes: 650_000))
-        let capped = try #require(encoder.encode(pb, maxBytes: 90_000))
+        let full = try #require(encoder.encode(pb, quality: 0.9, maxBytes: 650_000))
+        let lower = try #require(encoder.encode(pb, quality: 0.6, maxBytes: 650_000))
+        let capped = try #require(encoder.encode(pb, quality: 0.9, maxBytes: 90_000))
         #expect(hasBaselineSOF0([UInt8](full)))
+        #expect(hasBaselineSOF0([UInt8](lower)))
         #expect(hasBaselineSOF0([UInt8](capped)))
+        #expect(lower.count < full.count)
         #expect(capped.count <= 90_000 || capped.count < full.count)
     }
 }

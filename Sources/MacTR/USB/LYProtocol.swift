@@ -8,6 +8,7 @@
 //   src/trcc/adapters/device/ly.py
 
 import Foundation
+import Synchronization
 
 // MARK: - Device Info
 
@@ -32,7 +33,7 @@ private let handshakeHeader: [UInt8] = [
 private let chunkSize = 512
 private let chunkHeaderSize = 16
 private let chunkDataSize = 496  // 512 - 16
-private let usbWriteSize = 4096
+private let usbWriteSize = 262_144
 private let maxJPEGSize = 650_000
 
 // PM → FBL overrides
@@ -156,57 +157,19 @@ enum LYProtocol {
         return (count, remainder == 0 ? chunkDataSize : remainder)
     }
 
-    static func sendFrame(device: USBDevice, jpegData: Data) throws {
-        let pid = device.pid
-        let chunkCmd: UInt8 = (pid == 0x5408) ? 0x01 : 0x02
+    /// Reusable packet buffer so each frame avoids allocating/zeroing ~200 KB
+    /// and slicing it into dozens of `Data` copies.
+    private static let sendBuffer = Mutex<[UInt8]>([])
 
+    /// Pack a JPEG payload into LY 512-byte bulk chunks inside `buffer`,
+    /// reusing its allocation and explicitly zeroing all padding bytes so no
+    /// stale data from a previous larger frame can leak onto the wire.
+    /// Returns the total byte count to transmit.
+    static func packFrame(jpegData: Data, pid: UInt16, into buffer: inout [UInt8]) -> Int {
+        let chunkCmd: UInt8 = (pid == 0x5408) ? 0x01 : 0x02
         let totalSize = jpegData.count
         let (numChunks, lastChunkData) = chunkLayout(totalSize: totalSize)
 
-        // Build all 512-byte chunks
-        var chunks = Data(count: numChunks * chunkSize)
-
-        for i in 0..<numChunks {
-            let offset = i * chunkSize
-            let isLast = (i == numChunks - 1)
-            let dataLen = isLast ? lastChunkData : chunkDataSize
-
-            // 16-byte header (little-endian)
-            chunks[offset] = 0x01
-            chunks[offset + 1] = 0xFF
-
-            // Total payload size (LE32) at offset+2
-            chunks.withUnsafeMutableBytes { ptr in
-                ptr.storeBytes(of: UInt32(totalSize).littleEndian,
-                               toByteOffset: offset + 2, as: UInt32.self)
-                // This chunk's data length (LE16) at offset+6
-                ptr.storeBytes(of: UInt16(dataLen).littleEndian,
-                               toByteOffset: offset + 6, as: UInt16.self)
-            }
-
-            chunks[offset + 8] = chunkCmd
-
-            // Total chunk count (LE16) at offset+9, chunk index (LE16) at offset+11
-            chunks.withUnsafeMutableBytes { ptr in
-                ptr.storeBytes(of: UInt16(numChunks).littleEndian,
-                               toByteOffset: offset + 9, as: UInt16.self)
-                ptr.storeBytes(of: UInt16(i).littleEndian,
-                               toByteOffset: offset + 11, as: UInt16.self)
-            }
-
-            // Padding bytes [13:16] are already zero
-
-            // Copy payload
-            let srcOffset = i * chunkDataSize
-            let destOffset = offset + chunkHeaderSize
-            if dataLen > 0 {
-                chunks.replaceSubrange(
-                    destOffset..<destOffset + dataLen,
-                    with: jpegData[srcOffset..<srcOffset + dataLen])
-            }
-        }
-
-        // Pad chunk count to multiple of 4 (LY type) or 1 (LY1)
         let padMultiple = (pid == 0x5408) ? 4 : 1
         var paddedChunks = numChunks
         let remainder = paddedChunks % padMultiple
@@ -215,25 +178,70 @@ enum LYProtocol {
         }
         let totalBytes = paddedChunks * chunkSize
 
-        // Extend with zeros if needed
-        var sendBuf = chunks
-        if totalBytes > chunks.count {
-            sendBuf.append(Data(count: totalBytes - chunks.count))
+        if buffer.count < totalBytes {
+            buffer.reserveCapacity(max(totalBytes, usbWriteSize))
+            buffer.append(contentsOf: repeatElement(0, count: totalBytes - buffer.count))
         }
 
-        // Send in 4096-byte batches
-        var pos = 0
-        while pos < totalBytes {
-            let remaining = totalBytes - pos
-            let writeSize: Int
-            if remaining >= usbWriteSize {
-                writeSize = usbWriteSize
-            } else {
-                writeSize = (pid == 0x5408) ? min(2048, remaining) : remaining
+        buffer.withUnsafeMutableBytes { dstRaw in
+            let dst = dstRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            jpegData.withUnsafeBytes { srcRaw in
+                let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                let totalSizeLE = UInt32(totalSize).littleEndian
+                let numChunksLE = UInt16(numChunks).littleEndian
+
+                for i in 0..<numChunks {
+                    let offset = i * chunkSize
+                    let isLast = (i == numChunks - 1)
+                    let dataLen = isLast ? lastChunkData : chunkDataSize
+
+                    // 16-byte header (little-endian)
+                    dst[offset] = 0x01
+                    dst[offset + 1] = 0xFF
+                    dstRaw.storeBytes(of: totalSizeLE, toByteOffset: offset + 2, as: UInt32.self)
+                    dstRaw.storeBytes(of: UInt16(dataLen).littleEndian,
+                                      toByteOffset: offset + 6, as: UInt16.self)
+                    dst[offset + 8] = chunkCmd
+                    dstRaw.storeBytes(of: numChunksLE, toByteOffset: offset + 9, as: UInt16.self)
+                    dstRaw.storeBytes(of: UInt16(i).littleEndian,
+                                      toByteOffset: offset + 11, as: UInt16.self)
+                    // Always zero padding bytes [13:16] when reusing buffer
+                    dst[offset + 13] = 0
+                    dst[offset + 14] = 0
+                    dst[offset + 15] = 0
+
+                    let destOffset = offset + chunkHeaderSize
+                    if dataLen > 0, let srcBase {
+                        memcpy(dst + destOffset, srcBase + i * chunkDataSize, dataLen)
+                    }
+                    if dataLen < chunkDataSize {
+                        memset(dst + destOffset + dataLen, 0, chunkDataSize - dataLen)
+                    }
+                }
+
+                // Explicitly zero trailing alignment chunks
+                let usedBytes = numChunks * chunkSize
+                if totalBytes > usedBytes {
+                    memset(dst + usedBytes, 0, totalBytes - usedBytes)
+                }
             }
-            let slice = sendBuf[pos..<pos + writeSize]
-            _ = try device.bulkWrite(Data(slice), timeout: 5000)
-            pos += usbWriteSize
+        }
+
+        return totalBytes
+    }
+
+    static func sendFrame(device: USBDevice, jpegData: Data) throws {
+        try sendBuffer.withLock { buffer in
+            let totalBytes = packFrame(jpegData: jpegData, pid: device.pid, into: &buffer)
+            try buffer.withUnsafeBufferPointer { raw in
+                guard let base = raw.baseAddress else { return }
+                var pos = 0
+                while pos < totalBytes {
+                    let writeSize = min(usbWriteSize, totalBytes - pos)
+                    _ = try device.bulkWrite(base + pos, count: writeSize, timeout: 5000)
+                    pos += writeSize
+                }
+            }
         }
 
         // Read ACK

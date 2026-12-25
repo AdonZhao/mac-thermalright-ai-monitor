@@ -161,3 +161,28 @@ func unsupportedAnimationFPSFallsBack() throws {
             == DisplaySettings.default.animationFPS)
     }
 }
+
+@Test("every JPEG quality preset the picker offers survives a round trip")
+func everyOfferedJPEGQualityRoundTrips() throws {
+    try withThrowawayStore { store in
+        let prefs = Preferences(store: store)
+        for choice in Preferences.jpegQualityChoices {
+            var settings = DisplaySettings.default
+            settings.jpegQuality = choice.quality
+            prefs.save(settings)
+            #expect(prefs.load().jpegQuality == choice.quality,
+                    "\(choice.label) did not survive")
+        }
+    }
+}
+
+@Test("a JPEG quality the picker doesn't offer falls back to the default")
+func unsupportedJPEGQualityFallsBack() throws {
+    try withThrowawayStore { store in
+        for bad in [0.1, 0.83, 1.5] {
+            store.set(bad, forKey: Preferences.Key.jpegQuality)
+            #expect(Preferences(store: store).load().jpegQuality
+                == DisplaySettings.default.jpegQuality)
+        }
+    }
+}

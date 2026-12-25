@@ -258,7 +258,8 @@ final class DisplayEngine: @unchecked Sendable {
                 } else {
                     switch set {
                     case .systemMonitor:
-                        jpeg = monitorRenderer.renderJPEG(brightness: bright, rotate: rotate)
+                        jpeg = monitorRenderer.renderJPEG(
+                            brightness: bright, rotate: rotate, quality: settings.jpegQuality)
                     }
                 }
 

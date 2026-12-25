@@ -141,14 +141,21 @@ final class USBDevice: @unchecked Sendable {
     // MARK: - Transfers
 
     func bulkWrite(_ data: Data, timeout: UInt32 = 5000) throws -> Int {
-        var transferred: Int32 = 0
-        let result = data.withUnsafeBytes { ptr in
-            let mutable = UnsafeMutablePointer(
-                mutating: ptr.baseAddress!.assumingMemoryBound(to: UInt8.self))
-            return libusb_bulk_transfer(
-                handle, epOut, mutable, Int32(data.count),
-                &transferred, timeout)
+        try data.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return 0
+            }
+            return try bulkWrite(base, count: data.count, timeout: timeout)
         }
+    }
+
+    func bulkWrite(_ bytes: UnsafePointer<UInt8>, count: Int, timeout: UInt32 = 5000) throws -> Int {
+        guard count > 0 else { return 0 }
+        var transferred: Int32 = 0
+        let mutable = UnsafeMutablePointer(mutating: bytes)
+        let result = libusb_bulk_transfer(
+            handle, epOut, mutable, Int32(count),
+            &transferred, timeout)
         guard result == LIBUSB_SUCCESS.rawValue else {
             throw USBError.writeFailed(result)
         }

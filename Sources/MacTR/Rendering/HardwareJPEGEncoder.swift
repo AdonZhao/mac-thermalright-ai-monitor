@@ -93,10 +93,12 @@ final class HardwareJPEGEncoder: @unchecked Sendable {
         return true
     }
 
-    /// Encode a CVPixelBuffer to baseline JPEG, stepping quality down from 0.9
-    /// toward 0.3 if the encoded size exceeds `maxBytes` (mirrors `JPEGEncoder.encodePreprocessed`).
-    func encode(_ pixelBuffer: CVPixelBuffer, maxBytes: Int = 650_000) -> Data? {
-        var quality = 0.9
+    /// Encode a CVPixelBuffer to baseline JPEG, starting at `startQuality` and
+    /// stepping down toward 0.3 if the encoded size exceeds `maxBytes`
+    /// (mirrors `JPEGEncoder.encodePreprocessed`).
+    func encode(_ pixelBuffer: CVPixelBuffer, quality startQuality: Double = 0.9,
+                maxBytes: Int = 650_000) -> Data? {
+        var quality = max(0.3, min(1.0, startQuality))
         var lastData: Data?
         while quality >= 0.3 - 1e-6 {
             let clamped = max(0.3, quality)

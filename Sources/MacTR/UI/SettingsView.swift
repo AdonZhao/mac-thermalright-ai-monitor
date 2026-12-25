@@ -273,6 +273,20 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Image Quality") {
+                Picker("JPEG Quality", selection: $state.jpegQuality) {
+                    ForEach(Preferences.jpegQualityChoices) { choice in
+                        Text(choice.label).tag(choice.quality)
+                    }
+                }
+                .onChange(of: state.jpegQuality) {
+                    state.applySettings()
+                }
+                Text("Lower quality shrinks USB frame size. Hardware-encoded on Apple Silicon.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             // "Blanking" rather than "Night": the window is whatever the user sets,
             // and 10:00–12:00 is not a night.
             Section("Blanking") {

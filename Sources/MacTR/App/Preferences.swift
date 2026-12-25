@@ -11,22 +11,33 @@ struct DisplaySettings: Equatable, Sendable {
     var brightness: Int
     var refreshInterval: Double
     var animationFPS: Int
+    var jpegQuality: Double
     var night: NightSchedule
     var layout: DashboardLayout
 
     init(rotateDisplay: Bool, brightness: Int, refreshInterval: Double,
-         animationFPS: Int = 15, night: NightSchedule, layout: DashboardLayout = .default) {
+         animationFPS: Int = 15, jpegQuality: Double = 0.9,
+         night: NightSchedule, layout: DashboardLayout = .default) {
         self.rotateDisplay = rotateDisplay
         self.brightness = brightness
         self.refreshInterval = refreshInterval
         self.animationFPS = animationFPS
+        self.jpegQuality = jpegQuality
         self.night = night
         self.layout = layout
     }
 
     static let `default` = DisplaySettings(
         rotateDisplay: false, brightness: 5, refreshInterval: 0.5,
-        animationFPS: 15, night: .default, layout: .default)
+        animationFPS: 15, jpegQuality: 0.9, night: .default, layout: .default)
+}
+
+/// One JPEG quality preset offered in Settings.
+struct JPEGQualityChoice: Identifiable, Sendable {
+    let quality: Double
+    let label: String
+
+    var id: Double { quality }
 }
 
 /// One refresh interval the Settings picker offers.
@@ -71,6 +82,14 @@ struct Preferences {
         AnimationFPSChoice(fps: 0, label: "Off (use idle interval)"),
     ]
 
+    /// JPEG compression quality presets offered in Settings.
+    static let jpegQualityChoices: [JPEGQualityChoice] = [
+        JPEGQualityChoice(quality: 0.9, label: "90% — High (default)"),
+        JPEGQualityChoice(quality: 0.8, label: "80% — Balanced"),
+        JPEGQualityChoice(quality: 0.7, label: "70% — Compact"),
+        JPEGQualityChoice(quality: 0.6, label: "60% — Low Bandwidth"),
+    ]
+
     static let brightnessRange = 1...10
 
     /// `brightnessRange` as the `Double` range a `Slider` wants, so the slider
@@ -86,6 +105,7 @@ struct Preferences {
         static let brightness = "display.brightness"
         static let refreshInterval = "display.refreshInterval"
         static let animationFPS = "display.animationFPS"
+        static let jpegQuality = "display.jpegQuality"
         static let nightEnabled = "display.night.enabled"
         static let nightStartMinute = "display.night.startMinute"
         static let nightEndMinute = "display.night.endMinute"
@@ -120,6 +140,8 @@ struct Preferences {
                 read(Key.refreshInterval, or: LegacyKey.refreshInterval)),
             animationFPS: Self.validAnimationFPS(
                 store.object(forKey: Key.animationFPS) as? Int),
+            jpegQuality: Self.validJPEGQuality(
+                store.object(forKey: Key.jpegQuality) as? Double),
             night: NightSchedule(
                 enabled: store.object(forKey: Key.nightEnabled) as? Bool
                     ?? NightSchedule.default.enabled,
@@ -137,6 +159,7 @@ struct Preferences {
         store.set(Self.validBrightness(settings.brightness), forKey: Key.brightness)
         store.set(Self.validInterval(settings.refreshInterval), forKey: Key.refreshInterval)
         store.set(Self.validAnimationFPS(settings.animationFPS), forKey: Key.animationFPS)
+        store.set(Self.validJPEGQuality(settings.jpegQuality), forKey: Key.jpegQuality)
         store.set(settings.night.enabled, forKey: Key.nightEnabled)
         store.set(Self.validMinute(settings.night.startMinute,
                                    default: NightSchedule.default.startMinute),
@@ -191,6 +214,15 @@ struct Preferences {
             return DisplaySettings.default.animationFPS
         }
         return raw
+    }
+
+    private static func validJPEGQuality(_ raw: Double?) -> Double {
+        guard let raw,
+              let match = jpegQualityChoices.first(where: { abs($0.quality - raw) < 1e-6 })
+        else {
+            return DisplaySettings.default.jpegQuality
+        }
+        return match.quality
     }
 
     private static func validLayout(_ data: Data?) -> DashboardLayout {

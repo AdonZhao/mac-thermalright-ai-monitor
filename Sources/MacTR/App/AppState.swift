@@ -42,6 +42,7 @@ final class AppState {
     var brightness: Int
     var refreshInterval: Double
     var animationFPS: Int
+    var jpegQuality: Double
     var rotateDisplay: Bool
     var night: NightSchedule
     var layout: DashboardLayout
@@ -64,6 +65,7 @@ final class AppState {
         self.brightness = saved.brightness
         self.refreshInterval = saved.refreshInterval
         self.animationFPS = saved.animationFPS
+        self.jpegQuality = saved.jpegQuality
         self.night = saved.night
         self.layout = saved.layout
     }
@@ -75,6 +77,7 @@ final class AppState {
             brightness: brightness,
             refreshInterval: refreshInterval,
             animationFPS: animationFPS,
+            jpegQuality: jpegQuality,
             night: night,
             layout: layout)
     }

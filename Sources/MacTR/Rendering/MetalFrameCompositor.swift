@@ -486,10 +486,10 @@ final class MetalFrameCompositor: @unchecked Sendable {
     /// and encode to JPEG via VideoToolbox hardware encoder (zero CPU copies),
     /// falling back transparently to ImageIO if hardware encoding is unavailable.
     func renderToJPEG(uniforms: CompositeUniforms, brightness: Int,
-                      maxBytes: Int = 650_000) -> Data? {
+                      quality: Double = 0.9, maxBytes: Int = 650_000) -> Data? {
         guard dispatch(uniforms: uniforms, brightness: brightness) else { return nil }
         if let hw = hardwareJPEG,
-           let data = hw.encode(outputPixelBuffer, maxBytes: maxBytes) {
+           let data = hw.encode(outputPixelBuffer, quality: quality, maxBytes: maxBytes) {
             return data
         }
 
@@ -516,7 +516,7 @@ final class MetalFrameCompositor: @unchecked Sendable {
                     provider: provider, decode: nil, shouldInterpolate: false,
                     intent: .defaultIntent)
             else { return nil }
-            return JPEGEncoder.encodePreprocessed(image, maxBytes: maxBytes)
+            return JPEGEncoder.encodePreprocessed(image, quality: quality, maxBytes: maxBytes)
         }
     }
 

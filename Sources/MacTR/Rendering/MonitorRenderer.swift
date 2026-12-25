@@ -990,7 +990,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     /// Preferred frame loop entry point: composites on GPU via Metal directly
     /// into an opaque RGBX shared buffer and encodes JPEG with zero extra copies.
     /// Falls back transparently to CPU CoreGraphics if Metal is unavailable.
-    func renderJPEG(brightness: Int, rotate: Bool) -> Data? {
+    func renderJPEG(brightness: Int, rotate: Bool, quality: Double = 0.9) -> Data? {
         renderMutex.lock()
         defer { renderMutex.unlock() }
 
@@ -1007,7 +1007,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                 metal.updateClockIfNeeded(text: clockSpec.text, second: clockSpec.second,
                                           fontSize: clockSpec.fontSize)
             }
-            if let jpeg = metal.renderToJPEG(uniforms: uniforms, brightness: brightness) {
+            if let jpeg = metal.renderToJPEG(uniforms: uniforms, brightness: brightness,
+                                             quality: quality) {
                 return jpeg
             }
         }
@@ -1016,7 +1017,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         guard let image = renderLockedCPU(snapshot: snapshot, layout: layout, t: t) else {
             return nil
         }
-        return JPEGEncoder.encode(image, brightness: brightness, rotate: rotate)
+        return JPEGEncoder.encode(image, brightness: brightness, rotate: rotate, quality: quality)
     }
 
     /// Internal helper for parity tests comparing Metal GPU output against CPU `renderScene`.
@@ -1041,7 +1042,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
     func renderMetalJPEGForTesting(snapshot: DashboardSnapshot, layout: DashboardLayout,
                                    t: Double, brightness: Int = 1,
-                                   rotate: Bool = false) -> Data? {
+                                   rotate: Bool = false, quality: Double = 0.9) -> Data? {
         renderMutex.lock()
         defer { renderMutex.unlock() }
 
@@ -1055,7 +1056,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
             metal.updateClockIfNeeded(text: clockSpec.text, second: clockSpec.second,
                                       fontSize: clockSpec.fontSize)
         }
-        return metal.renderToJPEG(uniforms: uniforms, brightness: brightness)
+        return metal.renderToJPEG(uniforms: uniforms, brightness: brightness, quality: quality)
     }
 
     private static func makeLayerContext() -> CGContext? {

@@ -25,7 +25,8 @@ enum JPEGEncoder {
     /// Encode a CGImage to JPEG. Turns the frame 180° when `rotate` is true, for
     /// coolers whose LCD is mounted the other way up. Reduces quality if over 650KB.
     static func encode(
-        _ image: CGImage, brightness: Int = 1, rotate: Bool = false, maxBytes: Int = 650_000
+        _ image: CGImage, brightness: Int = 1, rotate: Bool = false,
+        quality: Double = 0.9, maxBytes: Int = 650_000
     ) -> Data? {
         let w = image.width
         let h = image.height
@@ -66,13 +67,14 @@ enum JPEGEncoder {
         }
 
         // Encode to JPEG with quality reduction loop
-        return encodePreprocessed(finalImage, maxBytes: maxBytes)
+        return encodePreprocessed(finalImage, quality: quality, maxBytes: maxBytes)
     }
 
     /// Encode an already-oriented, brightness-adjusted CGImage to JPEG with
     /// progressive quality reduction if the output exceeds `maxBytes`.
-    static func encodePreprocessed(_ image: CGImage, maxBytes: Int = 650_000) -> Data? {
-        var quality = 0.9
+    static func encodePreprocessed(_ image: CGImage, quality startQuality: Double = 0.9,
+                                   maxBytes: Int = 650_000) -> Data? {
+        var quality = max(0.3, min(1.0, startQuality))
         while quality > 0.3 {
             if let data = jpegData(from: image, quality: quality) {
                 if data.count <= maxBytes || quality <= 0.3 {
