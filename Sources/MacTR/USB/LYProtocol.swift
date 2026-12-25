@@ -59,33 +59,57 @@ private let fbl192ByPM: [Int: (Int, Int)] = [
 
 enum LYProtocol {
 
-    /// Perform USB handshake with the LCD device.
-    /// Sends 2048-byte init packet, reads 512-byte response, extracts device info.
+    /// True when the panel answers with a valid header whose status byte says
+    /// it is still booting ("not ready") and worth retrying shortly.
+    static func isNotReadyReply(_ bytes: [UInt8]) -> Bool {
+        bytes.count > 8 && bytes[0] == 0x03 && bytes[1] == 0xFF && bytes[8] == 0x02
+    }
+
+    /// Send handshake, retrying while the panel reports "not ready" (boot/wake).
     static func handshake(device: USBDevice) throws -> DeviceInfo {
+        let maxAttempts = 5
+        let notReadyDelay: TimeInterval = 0.2
+
         // Build 2048-byte handshake payload
         var payload = Data(count: 2048)
         for (i, byte) in handshakeHeader.enumerated() {
             payload[i] = byte
         }
 
-        // Send handshake
-        _ = try device.bulkWrite(payload, timeout: 1000)
-        print("[LY] Handshake sent (2048 bytes)")
+        var resp = Data()
+        var bytes: [UInt8] = []
+        for attempt in 1...maxAttempts {
+            _ = try device.bulkWrite(payload, timeout: 1000)
+            if attempt == 1 {
+                print("[LY] Handshake sent (2048 bytes)")
+            }
 
-        // Read response
-        let resp = try device.bulkRead(size: 512, timeout: 1000)
+            resp = try device.bulkRead(size: 512, timeout: 1000)
+            bytes = [UInt8](resp)
+            if isNotReadyReply(bytes) {
+                guard attempt < maxAttempts else {
+                    log("[LY] Device still not ready after \(attempt) attempts")
+                    throw LYError.handshakeFailed
+                }
+                log("[LY] Device not ready (attempt \(attempt)/\(maxAttempts)), retrying")
+                Thread.sleep(forTimeInterval: notReadyDelay)
+                continue
+            }
+            break
+        }
+
         print("[LY] Response: \(resp.count) bytes")
         print("[LY] Hex (first 48): \(resp.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " "))")
 
         // Validate
-        guard resp.count >= 37,
-              resp[0] == 3,
-              resp[1] == 0xFF,
-              resp[8] == 1
+        guard bytes.count >= 37,
+              bytes[0] == 3,
+              bytes[1] == 0xFF,
+              bytes[8] == 1
         else {
-            let b0 = resp.count > 0 ? String(format: "%02x", resp[0]) : "??"
-            let b1 = resp.count > 1 ? String(format: "%02x", resp[1]) : "??"
-            let b8 = resp.count > 8 ? String(format: "%02x", resp[8]) : "??"
+            let b0 = bytes.count > 0 ? String(format: "%02x", bytes[0]) : "??"
+            let b1 = bytes.count > 1 ? String(format: "%02x", bytes[1]) : "??"
+            let b8 = bytes.count > 8 ? String(format: "%02x", bytes[8]) : "??"
             print("[ERROR] Handshake validation failed: [0]=\(b0) [1]=\(b1) [8]=\(b8)")
             throw LYError.handshakeFailed
         }
@@ -231,6 +255,9 @@ enum LYProtocol {
     }
 
     static func sendFrame(device: USBDevice, jpegData: Data) throws {
+        guard jpegData.count <= maxJPEGSize else {
+            throw LYError.frameTooLarge(jpegData.count)
+        }
         try sendBuffer.withLock { buffer in
             let totalBytes = packFrame(jpegData: jpegData, pid: device.pid, into: &buffer)
             try buffer.withUnsafeBufferPointer { raw in
@@ -238,8 +265,11 @@ enum LYProtocol {
                 var pos = 0
                 while pos < totalBytes {
                     let writeSize = min(usbWriteSize, totalBytes - pos)
-                    _ = try device.bulkWrite(base + pos, count: writeSize, timeout: 5000)
-                    pos += writeSize
+                    let written = try device.bulkWrite(base + pos, count: writeSize, timeout: 5000)
+                    guard written > 0 else {
+                        throw LYError.writeStalled(offset: pos)
+                    }
+                    pos += written
                 }
             }
         }
@@ -254,11 +284,13 @@ enum LYProtocol {
 enum LYError: Error, CustomStringConvertible {
     case handshakeFailed
     case frameTooLarge(Int)
+    case writeStalled(offset: Int)
 
     var description: String {
         switch self {
         case .handshakeFailed: "Handshake validation failed"
         case .frameTooLarge(let size): "JPEG frame too large: \(size) bytes (max \(maxJPEGSize))"
+        case .writeStalled(let offset): "Bulk write stalled at byte offset \(offset)"
         }
     }
 }

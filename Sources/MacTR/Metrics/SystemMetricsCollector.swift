@@ -12,10 +12,27 @@ import IOKit.ps
 // MARK: - Data Structures
 
 struct CPUSnapshot: Sendable {
-    let perCore: [Double]  // percentage per core
+    let perCore: [Double]  // percentage per core (logical index from host_processor_info)
     let total: Double      // average percentage
     let loadAvg: (Double, Double, Double)
     let pCoreCount: Int    // performance cores (rest are efficiency)
+    let coreTypes: [CoreType]
+
+    init(perCore: [Double], total: Double, loadAvg: (Double, Double, Double),
+         pCoreCount: Int, coreTypes: [CoreType]? = nil) {
+        self.perCore = perCore
+        self.total = total
+        self.loadAvg = loadAvg
+        self.pCoreCount = pCoreCount
+        if let coreTypes, coreTypes.count == perCore.count {
+            self.coreTypes = coreTypes
+        } else {
+            let p = max(0, min(perCore.count, pCoreCount))
+            let e = perCore.count - p
+            self.coreTypes = Array(repeating: .efficiency, count: e)
+                + Array(repeating: .performance, count: p)
+        }
+    }
 }
 
 struct MemorySnapshot: Sendable {
@@ -75,6 +92,12 @@ struct BatterySnapshot: Sendable {
 struct SystemSnapshot: Sendable {
     let uptimeSeconds: Int
     let processCount: Int
+    /// MacTR's own CPU, in percent of ONE core (Activity Monitor convention).
+    var selfCPUPercent: Double = 0
+    /// MacTR's share of total active CPU work across all cores (0–100).
+    var selfShareOfLoad: Double? = nil
+    /// MacTR's physical memory footprint (`TASK_VM_INFO phys_footprint`).
+    var selfFootprintBytes: UInt64 = 0
 }
 
 // Equatable so the renderer can tell "same data, skip the static-layer rebuild".
@@ -83,6 +106,7 @@ extension CPUSnapshot: Equatable {
     static func == (a: CPUSnapshot, b: CPUSnapshot) -> Bool {
         a.perCore == b.perCore && a.total == b.total
             && a.loadAvg == b.loadAvg && a.pCoreCount == b.pCoreCount
+            && a.coreTypes == b.coreTypes
     }
 }
 extension MemorySnapshot: Equatable {}
@@ -100,13 +124,7 @@ final class SystemMetricsCollector: @unchecked Sendable {
 
     // Previous CPU ticks for delta calculation
     // Hardware facts that cannot change while the process runs — read once
-    // instead of re-querying sysctl every 0.5s tick.
-    private let pCoresSysctl: Int32 = {
-        var v: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        sysctlbyname("hw.perflevel0.logicalcpu", &v, &size, nil, 0)
-        return v  // 0 on Intel — collectCPU falls back to the core count
-    }()
+    // instead of re-querying sysctl every tick.
     private let totalRAM: UInt64 = {
         var v: UInt64 = 0
         var size = MemoryLayout<UInt64>.size
@@ -116,6 +134,13 @@ final class SystemMetricsCollector: @unchecked Sendable {
     private let pageSize = UInt64(getpagesize())
 
     private var prevTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
+
+    // Self-load measurement window (MacTR's own CPU vs. whole-machine busy time)
+    private var prevSelfCPUSeconds: Double = 0
+    private var prevSelfWall: Date?
+    private var prevHostTicks: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+    private var lastSelfCPU: Double = 0
+    private var lastSelfShare: Double?
 
     // Previous network bytes for delta calculation
     private var prevNetRx: UInt64 = 0
@@ -191,13 +216,15 @@ final class SystemMetricsCollector: @unchecked Sendable {
         var loadavg: [Double] = [0, 0, 0]
         getloadavg(&loadavg, 3)
 
-        // If the P-core sysctl failed at init (Intel), assume all cores are P-cores
-        let pCount = pCoresSysctl > 0 ? Int(pCoresSysctl) : perCore.count
+        // Core types come from IODeviceTree:/cpus (never guessed from counts)
+        let types = CoreTopology.types
+        let pCount = types.count == perCore.count ? CoreTopology.pCoreCount : perCore.count
 
         return CPUSnapshot(
             perCore: perCore, total: total,
             loadAvg: (loadavg[0], loadavg[1], loadavg[2]),
-            pCoreCount: pCount)
+            pCoreCount: pCount,
+            coreTypes: types.count == perCore.count ? types : nil)
     }
 
     // MARK: - Memory
@@ -390,7 +417,85 @@ final class SystemMetricsCollector: @unchecked Sendable {
         sysctl(&mib, 3, nil, &procSize, nil, 0)
         let count = procSize / MemoryLayout<kinfo_proc>.size
 
-        return SystemSnapshot(uptimeSeconds: uptime, processCount: count)
+        let (selfCPU, selfShare) = measureSelfLoad()
+        let footprint = Self.selfFootprintBytes()
+
+        return SystemSnapshot(
+            uptimeSeconds: uptime,
+            processCount: count,
+            selfCPUPercent: selfCPU,
+            selfShareOfLoad: selfShare,
+            selfFootprintBytes: footprint)
+    }
+
+    // MARK: - Self Load (MacTR's own cost)
+
+    /// Measures MacTR's own CPU time over a >=2s window so single ticks don't
+    /// make the readout jump. Wrapping subtraction handles UInt32 tick wrap.
+    private func measureSelfLoad() -> (Double, Double?) {
+        let now = Date()
+        var ru = rusage()
+        getrusage(RUSAGE_SELF, &ru)
+        let cpuSec = Double(ru.ru_utime.tv_sec) + Double(ru.ru_utime.tv_usec) / 1e6
+            + Double(ru.ru_stime.tv_sec) + Double(ru.ru_stime.tv_usec) / 1e6
+        let ticks = hostCPUTicks()
+
+        guard let prevWall = prevSelfWall, let ticks else {
+            prevSelfWall = now
+            prevSelfCPUSeconds = cpuSec
+            if let ticks { prevHostTicks = ticks }
+            return (0, nil)
+        }
+        let wall = now.timeIntervalSince(prevWall)
+        guard wall >= 2.0 else { return (lastSelfCPU, lastSelfShare) }
+
+        let selfCores = max(0, cpuSec - prevSelfCPUSeconds) / wall
+        lastSelfCPU = selfCores * 100
+
+        let dUser = Double(ticks.0 &- prevHostTicks.0)
+        let dSys = Double(ticks.1 &- prevHostTicks.1)
+        let dIdle = Double(ticks.2 &- prevHostTicks.2)
+        let dNice = Double(ticks.3 &- prevHostTicks.3)
+        let dBusy = dUser + dSys + dNice
+        let dTotal = dBusy + dIdle
+        if dTotal > 0 {
+            let ncpu = Double(ProcessInfo.processInfo.activeProcessorCount)
+            let systemCores = dBusy / dTotal * ncpu
+            lastSelfShare = systemCores > 0.01 ? min(100, selfCores / systemCores * 100) : nil
+        } else {
+            lastSelfShare = nil
+        }
+
+        prevSelfWall = now
+        prevSelfCPUSeconds = cpuSec
+        prevHostTicks = ticks
+        return (lastSelfCPU, lastSelfShare)
+    }
+
+    private func hostCPUTicks() -> (UInt32, UInt32, UInt32, UInt32)? {
+        var info = host_cpu_load_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        return (info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3)
+    }
+
+    /// `TASK_VM_INFO phys_footprint` — matches Activity Monitor's Memory column.
+    static func selfFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
     }
 
     // MARK: - Network Traffic (sysctl — no subprocess, 64-bit counters)

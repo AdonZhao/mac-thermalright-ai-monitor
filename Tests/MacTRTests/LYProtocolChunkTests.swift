@@ -80,6 +80,20 @@ func packFrameReuseZeroesStaleBytes() {
     #expect(buf[28..<2048].allSatisfy { $0 == 0 })
 }
 
+@Test("isNotReadyReply detects booting panel replies only")
+func handshakeNotReadyDetection() {
+    var notReady = [UInt8](repeating: 0, count: 37)
+    notReady[0] = 0x03
+    notReady[1] = 0xFF
+    notReady[8] = 0x02
+    #expect(LYProtocol.isNotReadyReply(notReady))
+
+    var ready = notReady
+    ready[8] = 0x01
+    #expect(!LYProtocol.isNotReadyReply(ready))
+    #expect(!LYProtocol.isNotReadyReply([0x03, 0xFF, 0x00]))
+}
+
 private func readLE16(_ buf: [UInt8], _ offset: Int) -> UInt16 {
     UInt16(buf[offset]) | (UInt16(buf[offset + 1]) << 8)
 }

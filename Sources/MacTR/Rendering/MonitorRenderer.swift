@@ -108,6 +108,22 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
     // MARK: Layer cache
 
+    private struct SystemStaticKey: Equatable {
+        let uptimeMinutes: Int
+        let processCount: Int
+        let selfCPUTenths: Int
+        let selfShareTenths: Int?
+        let selfFootprintMB: Int
+
+        init(_ sys: SystemSnapshot) {
+            uptimeMinutes = sys.uptimeSeconds / 60
+            processCount = sys.processCount
+            selfCPUTenths = Int((sys.selfCPUPercent * 10).rounded())
+            selfShareTenths = sys.selfShareOfLoad.map { Int(($0 * 10).rounded()) }
+            selfFootprintMB = Int((Double(sys.selfFootprintBytes) / 1_048_576).rounded())
+        }
+    }
+
     private struct StaticKey: Equatable {
         let layout: DashboardLayout
         let dayKey: String?
@@ -119,7 +135,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         let net: NetworkSnapshot?
         let battery: BatterySnapshot?
         let temp: TemperatureSnapshot?
-        let sys: SystemSnapshot?
+        let sys: SystemStaticKey?
         let netRxHistory: [Double]?
         let netTxHistory: [Double]?
         let diskReadHistory: [Double]?
@@ -377,6 +393,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     private func metricsLoop() {
         log("[Metrics] Loop started on metricsQueue")
         var slowTick = 0
+        var tempTick = 0
+        var diskTick = 0
         while true {
             lock.lock()
             let running = metricsRunning
@@ -388,7 +406,11 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
 
             let kinds = layout.enabledKinds
             let runSlow = forceSlow || slowTick >= 2
-            if runSlow { slowTick = 0 } else { slowTick += 1 }
+            let runTemp = forceSlow || tempTick >= 4
+            let runDisk = forceSlow || diskTick >= 59
+            slowTick = runSlow ? 0 : slowTick + 1
+            tempTick = runTemp ? 0 : tempTick + 1
+            diskTick = runDisk ? 0 : diskTick + 1
 
             autoreleasepool {
                 let cpu = kinds.contains(.cpu) ? collector.collectCPU() : nil
@@ -403,13 +425,13 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                 var sys: SystemSnapshot?
                 var agents: AgentsSnapshot?
 
+                if runTemp && (kinds.contains(.cpu) || kinds.contains(.gpu)) {
+                    temp = collector.collectTemperature()
+                }
+                if runDisk && kinds.contains(.disk) {
+                    disk = collector.collectDisk()
+                }
                 if runSlow {
-                    if kinds.contains(.cpu) || kinds.contains(.gpu) {
-                        temp = collector.collectTemperature()
-                    }
-                    if kinds.contains(.disk) {
-                        disk = collector.collectDisk()
-                    }
                     if kinds.contains(.clock) {
                         battery = collector.collectBattery()
                     }
@@ -489,7 +511,9 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         let net = NetworkSnapshot(rxBytesPerSec: 14_800_000, txBytesPerSec: 2_350_000)
         let battery = BatterySnapshot(percent: 87, isCharging: true, isPresent: true)
         let temp = TemperatureSnapshot(cpuTemp: 52, gpuTemp: 45, thermalState: 0)
-        let sys = SystemSnapshot(uptimeSeconds: 27 * 3600 + 3 * 60, processCount: 612)
+        let sys = SystemSnapshot(
+            uptimeSeconds: 27 * 3600 + 3 * 60, processCount: 612,
+            selfCPUPercent: 4.2, selfShareOfLoad: 1.8, selfFootprintBytes: 256 * 1_048_576)
         let agents = AgentsSnapshot(
             claude: AgentUsage(available: true,
                                todayInputTokens: 48_300_000, todayOutputTokens: 512_000,
@@ -586,7 +610,8 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
             battery: kinds.contains(.clock) ? snapshot.battery : nil,
             temp: (kinds.contains(.cpu) || kinds.contains(.gpu))
                 ? (snapshot.temp ?? DashboardSnapshot.emptyTemp) : nil,
-            sys: (kinds.contains(.memory) || kinds.contains(.clock)) ? snapshot.sys : nil,
+            sys: (kinds.contains(.memory) || kinds.contains(.clock))
+                ? snapshot.sys.map(SystemStaticKey.init) : nil,
             netRxHistory: kinds.contains(.network) ? snapshot.netRxHistory : nil,
             netTxHistory: kinds.contains(.network) ? snapshot.netTxHistory : nil,
             diskReadHistory: kinds.contains(.disk) ? snapshot.diskReadHistory : nil,

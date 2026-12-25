@@ -81,7 +81,7 @@ extension MonitorRenderer {
 
     private func formatUptime(_ seconds: Int) -> String {
         let h = seconds / 3600, m = (seconds % 3600) / 60
-        return h >= 24 ? "\(h / 24)d \(h % 24)h" : "\(h)h \(m)m"
+        return h >= 24 ? "\(h / 24)d \(h % 24)h \(m)m" : "\(h)h \(m)m"
     }
 
     private func formatMemoryMB(_ mb: Int) -> String {
@@ -142,31 +142,16 @@ extension MonitorRenderer {
         let spacing = min(36, (bottomLimit - y - 18) / max(coreCount, 1))
         let startY = y + 18 + spacing / 2
 
-        let pCoreCount = cpu.pCoreCount
-        let eCoreCount = max(0, coreCount - pCoreCount)
-
-        for row in 0..<coreCount {
+        let coreRows = CoreTopology.displayRows(for: cpu.coreTypes)
+        for (row, entry) in coreRows.enumerated() {
             let by = startY + row * spacing
             if by + Int(fontSize) > bottomLimit { break }
 
-            let coreIndex: Int
-            let isECore: Bool
-            let label: String
-            if row < eCoreCount {
-                coreIndex = pCoreCount + row
-                isECore = true
-                label = "E\(row + 1)"
-            } else {
-                coreIndex = row - eCoreCount
-                isECore = false
-                label = "P\(row - eCoreCount + 1)"
-            }
+            let pct = entry.index < cpu.perCore.count ? cpu.perCore[entry.index] : 0
+            let barColor = entry.isEfficiency ? Color.cyan : Color.forPercent(pct)
 
-            let pct = coreIndex < cpu.perCore.count ? cpu.perCore[coreIndex] : 0
-            let barColor = isECore ? Color.cyan : Color.forPercent(pct)
-
-            Draw.text(ctx, label, x: barX, y: by,
-                      font: Fonts.system(fontSize), color: isECore ? Color.cyan : Color.textD)
+            Draw.text(ctx, entry.label, x: barX, y: by,
+                      font: Fonts.system(fontSize), color: entry.isEfficiency ? Color.cyan : Color.textD)
             Draw.bar(ctx, x: barX + 28, y: by + 4, w: max(20, barW - 76), h: barH,
                      percent: pct, color: barColor)
             Draw.text(ctx, String(format: "%.0f%%", pct),
@@ -412,17 +397,27 @@ extension MonitorRenderer {
             ("Compressed", compressedGB, Color.purple),
             ("Available", availGB, Color.cyan),
         ]
+        let baseSize: CGFloat = compact ? 15 : 17
+        let rowPitch = hasSeparateClock ? 48 : 42
+        let barOffset = hasSeparateClock ? 24 : 22
         for (label, val, color) in items {
-            Draw.text(ctx, label, x: rx, y: ry,
-                      font: Fonts.system(compact ? 15 : 17), color: Color.textL)
-            let valStr = String(format: "%.1fG", val)
-            let valFont = Fonts.system(compact ? 15 : 17)
+            // Omit decimals >= 100G; shrink label only when it would collide with value.
+            let valStr = val >= 100 ? String(format: "%.0fG", val) : String(format: "%.1fG", val)
+            let valFont = Fonts.system(baseSize)
             let valW = (valStr as NSString).size(withAttributes: [.font: valFont]).width
+            let room = CGFloat(rw) - valW - 6
+            var labelSize = baseSize
+            while labelSize > 12,
+                  (label as NSString).size(withAttributes: [.font: Fonts.system(labelSize)]).width > room {
+                labelSize -= 1
+            }
+            Draw.text(ctx, label, x: rx, y: ry + Int(baseSize - labelSize),
+                      font: Fonts.system(labelSize), color: Color.textL)
             Draw.text(ctx, valStr, x: Int(CGFloat(rx + rw) - valW), y: ry,
                       font: valFont, color: Color.textS)
-            Draw.bar(ctx, x: rx, y: ry + 24, w: max(20, rw), h: 10,
+            Draw.bar(ctx, x: rx, y: ry + barOffset, w: max(20, rw), h: 10,
                      percent: val / totalGB * 100, color: color)
-            ry += 48
+            ry += rowPitch
         }
 
         if hasSeparateClock {
@@ -467,21 +462,30 @@ extension MonitorRenderer {
 
             let (dateStr, weekdayStr) = formattedDate(t: t)
             let ix = x + (compact ? 170 : 190)
-            Draw.text(ctx, dateStr, x: ix, y: y + h - 196,
-                      font: Fonts.system(compact ? 20 : 22, weight: .semibold), color: Color.textW)
-            Draw.text(ctx, weekdayStr, x: ix, y: y + h - 170,
-                      font: Fonts.system(16), color: Color.textS)
-
             let iw = w - (ix - x) - 16
-            func stat(_ label: String, _ value: String, _ sy: Int) {
-                Draw.text(ctx, label, x: ix, y: sy, font: Fonts.system(15), color: Color.textL)
-                let vf = Fonts.system(15, weight: .medium)
+            let dateY = y + h - 208
+            Draw.text(ctx, dateStr, x: ix, y: dateY,
+                      font: Fonts.system(compact ? 19 : 21, weight: .semibold), color: Color.textW)
+            let wdFont = Fonts.system(14)
+            let wdW = (weekdayStr as NSString).size(withAttributes: [.font: wdFont]).width
+            Draw.text(ctx, weekdayStr, x: Int(CGFloat(ix + iw) - wdW), y: dateY + 4,
+                      font: wdFont, color: Color.textS)
+
+            func stat(_ label: String, _ value: String, _ sy: Int,
+                      valueColor: CGColor = Color.textS) {
+                Draw.text(ctx, label, x: ix, y: sy, font: Fonts.system(14), color: Color.textL)
+                let vf = Fonts.system(14, weight: .medium)
                 let vw = (value as NSString).size(withAttributes: [.font: vf]).width
-                Draw.text(ctx, value, x: Int(CGFloat(ix + iw) - vw), y: sy, font: vf, color: Color.textS)
+                Draw.text(ctx, value, x: Int(CGFloat(ix + iw) - vw), y: sy,
+                          font: vf, color: valueColor)
             }
             if let sys {
-                stat("Uptime", formatUptime(sys.uptimeSeconds), y + h - 142)
-                stat("Procs", "\(sys.processCount)", y + h - 120)
+                stat("Uptime", formatUptime(sys.uptimeSeconds), y + h - 180)
+                stat("Procs", "\(sys.processCount)", y + h - 158)
+                let memMB = Int((Double(sys.selfFootprintBytes) / 1_048_576).rounded())
+                let selfStr = String(format: "%.1f%% · %dM", sys.selfCPUPercent, memMB)
+                let selfColor = sys.selfCPUPercent >= 10 ? Color.orange : Color.textS
+                stat("MacTR", selfStr, y + h - 136, valueColor: selfColor)
             }
         }
     }
@@ -718,33 +722,52 @@ extension MonitorRenderer {
                   font: Fonts.system(24, weight: .bold), color: Color.purple)
 
         let (dateStr, weekdayStr) = formattedDate(t: t)
-        Draw.text(ctx, dateStr, x: x + pad, y: y + 54,
-                  font: Fonts.system(w >= 460 ? 32 : 26, weight: .semibold), color: Color.textW)
-        Draw.text(ctx, weekdayStr, x: x + pad, y: y + (w >= 460 ? 92 : 86),
-                  font: Fonts.system(18), color: Color.textS)
+        Draw.text(ctx, dateStr, x: x + pad, y: y + 46,
+                  font: Fonts.system(w >= 460 ? 30 : 25, weight: .semibold), color: Color.textW)
+        let wdFont = Fonts.system(17)
+        let wdW = (weekdayStr as NSString).size(withAttributes: [.font: wdFont]).width
+        Draw.text(ctx, weekdayStr, x: Int(rightEdge - wdW), y: y + (w >= 460 ? 58 : 54),
+                  font: wdFont, color: Color.textS)
 
-        func statRow(_ label: String, _ value: String, _ sy: Int) {
-            Draw.text(ctx, label, x: x + pad, y: sy, font: Fonts.system(17), color: Color.textL)
-            let vf = Fonts.system(17, weight: .medium)
+        func statRow(_ label: String, _ value: String, _ sy: Int,
+                     fontSize: CGFloat = 16, labelColor: CGColor = Color.textL,
+                     valueColor: CGColor = Color.textS) {
+            Draw.text(ctx, label, x: x + pad, y: sy,
+                      font: Fonts.system(fontSize), color: labelColor)
+            let vf = Fonts.system(fontSize, weight: .medium)
             let vw = (value as NSString).size(withAttributes: [.font: vf]).width
-            Draw.text(ctx, value, x: Int(rightEdge - vw), y: sy, font: vf, color: Color.textS)
+            Draw.text(ctx, value, x: Int(rightEdge - vw), y: sy, font: vf, color: valueColor)
         }
 
         if let sys {
-            statRow("Uptime", formatUptime(sys.uptimeSeconds), y + 122)
-            statRow("Procs", "\(sys.processCount)", y + 148)
+            statRow("Uptime", formatUptime(sys.uptimeSeconds), y + 84)
+            statRow("Procs", "\(sys.processCount)", y + 108)
         }
 
         if let bat = battery, bat.isPresent {
-            let by = y + 178
+            let by = y + 132
             let statusText = bat.isCharging ? "⚡ \(bat.percent)%" : "\(bat.percent)%"
             let batColor = bat.isCharging ? Color.green : Color.forPercent(Double(100 - bat.percent))
-            Draw.text(ctx, "Battery", x: x + pad, y: by, font: Fonts.system(17), color: Color.textL)
-            let vf = Fonts.system(17, weight: .medium)
-            let vw = (statusText as NSString).size(withAttributes: [.font: vf]).width
-            Draw.text(ctx, statusText, x: Int(rightEdge - vw), y: by, font: vf, color: batColor)
-            Draw.bar(ctx, x: x + pad, y: by + 24, w: innerW, h: 8,
+            statRow("Battery", statusText, by, valueColor: batColor)
+            Draw.bar(ctx, x: x + pad, y: by + 22, w: innerW, h: 8,
                      percent: Double(bat.percent), color: batColor)
+        }
+
+        if let sys {
+            Draw.line(ctx, from: CGPoint(x: x + pad, y: y + 174),
+                      to: CGPoint(x: x + w - pad, y: y + 174), color: Color.border)
+            let cpuText: String
+            if let share = sys.selfShareOfLoad, w >= 340 {
+                cpuText = String(format: "%.1f%% (%.1f%% sys)", sys.selfCPUPercent, share)
+            } else {
+                cpuText = String(format: "%.1f%%", sys.selfCPUPercent)
+            }
+            let cpuColor = sys.selfCPUPercent >= 10 ? Color.orange : Color.textS
+            let memMB = Int((Double(sys.selfFootprintBytes) / 1_048_576).rounded())
+            statRow("MacTR CPU", cpuText, y + 182, fontSize: 15,
+                    labelColor: Color.textL, valueColor: cpuColor)
+            statRow("MacTR Mem", "\(memMB) MB", y + 204, fontSize: 15,
+                    labelColor: Color.textD, valueColor: Color.textS)
         }
 
         let dividerY = y + h - 116
