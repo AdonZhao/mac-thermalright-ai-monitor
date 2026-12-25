@@ -24,7 +24,7 @@ struct SettingsView: View {
             }
 
             Tab("Device", systemImage: "cable.connector") {
-                deviceSettings
+                DeviceSettingsView(state: state)
             }
 
             Tab("About", systemImage: "info.circle") {
@@ -301,42 +301,6 @@ struct SettingsView: View {
         .padding()
     }
 
-    // MARK: - Device Tab
-
-    private var deviceSettings: some View {
-        Form {
-            Section("Connection") {
-                LabeledContent("Status") {
-                    HStack {
-                        Circle()
-                            .fill(state.isConnected ? .green : .red)
-                            .frame(width: 8, height: 8)
-                        Text(state.isConnected ? "Connected" : "Disconnected")
-                    }
-                }
-
-                if let info = state.deviceInfo {
-                    LabeledContent("Resolution", value: "\(info.width) × \(info.height)")
-                    LabeledContent("PM / SUB / FBL", value: "\(info.pm) / \(info.sub) / \(info.fbl)")
-                    LabeledContent("PID", value: String(format: "0x%04X", info.pid))
-                }
-
-                if !state.isConnected {
-                    Button("Reconnect") {
-                        state.connect()
-                    }
-                }
-            }
-
-            Section("Statistics") {
-                LabeledContent("Frames Sent", value: "\(state.frameCount)")
-                LabeledContent("Last Frame", value: "\(state.lastFrameSize / 1024) KB")
-            }
-        }
-        .formStyle(.grouped)
-        .padding()
-    }
-
     // MARK: - About Tab
 
     private var aboutView: some View {
@@ -464,5 +428,53 @@ private struct LayoutPreviewBar: View {
             }
         }
         .frame(height: 86)
+    }
+}
+
+/// Isolated Device tab so live connection/statistics updates never invalidate
+/// the root Settings `TabView` or macOS toolbar.
+private struct DeviceSettingsView: View {
+    let state: AppState
+
+    var body: some View {
+        Form {
+            Section("Connection") {
+                LabeledContent("Status") {
+                    HStack {
+                        Circle()
+                            .fill(state.isConnected ? .green : .red)
+                            .frame(width: 8, height: 8)
+                        Text(state.isConnected ? "Connected" : "Disconnected")
+                    }
+                }
+
+                if let info = state.deviceInfo {
+                    LabeledContent("Resolution", value: "\(info.width) × \(info.height)")
+                    LabeledContent("PM / SUB / FBL", value: "\(info.pm) / \(info.sub) / \(info.fbl)")
+                    LabeledContent("PID", value: String(format: "0x%04X", info.pid))
+                }
+
+                if !state.isConnected {
+                    Button("Reconnect") {
+                        state.connect()
+                    }
+                }
+            }
+
+            DeviceStatisticsSection(state: state)
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+}
+
+private struct DeviceStatisticsSection: View {
+    let state: AppState
+
+    var body: some View {
+        Section("Statistics") {
+            LabeledContent("Frames Sent", value: "\(state.frameCount)")
+            LabeledContent("Last Frame", value: "\(state.lastFrameSize / 1024) KB")
+        }
     }
 }

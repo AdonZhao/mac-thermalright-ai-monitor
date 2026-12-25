@@ -86,12 +86,12 @@ final class AppState {
             Task { @MainActor in
                 guard let self else { return }
                 let prev = self.isConnected
-                self.isConnected = status.connected
-                self.isConnecting = status.connecting
-                self.deviceInfo = status.deviceInfo ?? self.deviceInfo
-                self.statusMessage = status.message
-                self.frameCount = status.frameCount
-                self.lastFrameSize = status.lastFrameSize
+                if self.isConnected != status.connected { self.isConnected = status.connected }
+                if self.isConnecting != status.connecting { self.isConnecting = status.connecting }
+                if let info = status.deviceInfo { self.deviceInfo = info }
+                if self.statusMessage != status.message { self.statusMessage = status.message }
+                if self.frameCount != status.frameCount { self.frameCount = status.frameCount }
+                if self.lastFrameSize != status.lastFrameSize { self.lastFrameSize = status.lastFrameSize }
 
                 // Log state changes + post notification for UI refresh
                 if status.connected != prev {

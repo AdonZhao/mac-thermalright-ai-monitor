@@ -179,8 +179,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var previewTimer: Timer?
     private var previewShown = false
 
-    // Settings — one window, reused. Held here because NSWindow does not retain
-    // itself: without this the window could be released while still on screen.
+    // Settings — one window while open, released on close so the hidden
+    // SwiftUI hosting controller does not keep observing AppState in the background.
     private var settingsWindow: NSWindow?
 
     // Menu items that need updating
@@ -380,10 +380,15 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func updateMenuItems() {
         // Status
         let dot = appState.isConnected ? "🟢" : "🔴"
-        statusMenuItem.title = "\(dot) \(appState.statusMessage)"
+        let title = "\(dot) \(appState.statusMessage)"
+        if statusMenuItem.title != title {
+            statusMenuItem.title = title
+        }
 
         // Reconnect visibility
-        reconnectItem.isHidden = appState.isConnected
+        if reconnectItem.isHidden != appState.isConnected {
+            reconnectItem.isHidden = appState.isConnected
+        }
     }
 
     // MARK: - Preview Window (auto-fallback when LCD is disconnected)
@@ -455,13 +460,24 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         showPreview(); previewShown = true
     }
 
-    // User closed the preview window — stop rendering to it. previewShown stays true
-    // so we don't immediately reopen it; it comes back on the next display-target
-    // transition (LCD unplug, or entering/leaving the night window).
+    // User closed the preview or settings window.
+    // - Preview: stop rendering to it; previewShown stays true so we don't immediately
+    //   reopen it until the next display-target transition.
+    // - Settings: release it so the hidden NSHostingController<SettingsView> stops
+    //   observing AppState in the background; reopen builds a fresh window.
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window == previewWindow else { return }
-        previewTimer?.invalidate()
-        previewTimer = nil
+        guard let window = notification.object as? NSWindow else { return }
+        if window == previewWindow {
+            previewTimer?.invalidate()
+            previewTimer = nil
+        } else if window == settingsWindow {
+            settingsWindow = nil
+            // Detach the SwiftUI hosting controller after AppKit finishes close
+            // teardown so its ViewGraph cannot keep observing AppState in the background.
+            DispatchQueue.main.async {
+                window.contentViewController = nil
+            }
+        }
     }
 
     // MARK: - Actions
@@ -496,8 +512,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         window.title = "MacTR Settings"
         window.contentViewController = controller
         window.setContentSize(controller.view.fittingSize)
+        window.delegate = self
 
-        // Closing must hide, not deallocate — the menu item reopens this instance.
+        // Keep ARC as the sole owner so windowWillClose can clear settingsWindow
+        // and detach the hosting controller cleanly without AppKit double-releasing.
         window.isReleasedWhenClosed = false
 
         // center() can leave the origin on a half point, which blurs everything

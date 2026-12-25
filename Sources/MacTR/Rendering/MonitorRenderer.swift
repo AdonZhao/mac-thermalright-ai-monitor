@@ -387,7 +387,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
             guard running else { break }
 
             let kinds = layout.enabledKinds
-            let runSlow = forceSlow || slowTick >= 4
+            let runSlow = forceSlow || slowTick >= 2
             if runSlow { slowTick = 0 } else { slowTick += 1 }
 
             autoreleasepool {
@@ -447,7 +447,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
                 lock.unlock()
             }
 
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: 1.0)
         }
         log("[Metrics] Loop exited (metricsRunning=false)")
     }
