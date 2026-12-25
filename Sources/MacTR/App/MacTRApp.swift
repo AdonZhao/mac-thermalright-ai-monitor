@@ -507,9 +507,12 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         let controller = NSHostingController(rootView: SettingsView(state: appState))
         let window = NSWindow(
             contentRect: .zero,
-            styleMask: [.titled, .closable],
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "MacTR Settings"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
         window.contentViewController = controller
         window.setContentSize(controller.view.fittingSize)
         window.delegate = self

@@ -151,6 +151,7 @@ final class DisplayEngine: @unchecked Sendable {
     }
 
     func reconnect() {
+        log("[Engine] Reconnect requested")
         usbQueue.async { [weak self] in
             self?.connectAndRun()
         }
@@ -191,12 +192,15 @@ final class DisplayEngine: @unchecked Sendable {
         do {
             try dev.open()
         } catch USBError.deviceNotFound {
+            log("[USB] Open failed: device not found")
             postStatus(connected: false, message: "Device not found")
             return
         } catch USBError.deviceBusy {
+            log("[USB] Open failed: device busy")
             postStatus(connected: false, message: "Device busy (Chrome?)")
             return
         } catch {
+            log("[USB] Open failed: \(error)")
             postStatus(connected: false, message: "Error: \(error)")
             return
         }
@@ -208,8 +212,25 @@ final class DisplayEngine: @unchecked Sendable {
                        message: "Connected (\(info.width)x\(info.height))")
             runFrameLoop(device: dev, info: info)
         } catch {
+            log("[USB] Handshake failed: \(error)")
+            log("[USB] Resetting device and retrying handshake once...")
+            _ = dev.reset()
             dev.close()
-            postStatus(connected: false, message: "Handshake failed")
+            Thread.sleep(forTimeInterval: 0.5)
+
+            let retryDev = USBDevice()
+            do {
+                try retryDev.open()
+                let info = try LYProtocol.handshake(device: retryDev)
+                device = retryDev
+                postStatus(connected: true, deviceInfo: info,
+                           message: "Connected (\(info.width)x\(info.height))")
+                runFrameLoop(device: retryDev, info: info)
+            } catch {
+                retryDev.close()
+                log("[USB] Retry after reset failed: \(error)")
+                postStatus(connected: false, message: "Handshake failed")
+            }
         }
     }
 

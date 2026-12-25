@@ -76,16 +76,34 @@ enum LYProtocol {
             payload[i] = byte
         }
 
+        // Drain any stale buffered reply left behind if the previous process exited mid-frame.
+        if let stale = try? device.bulkRead(size: 512, timeout: 50), !stale.isEmpty {
+            log("[LY] Drained \(stale.count) stale bytes before handshake")
+        }
+
         var resp = Data()
         var bytes: [UInt8] = []
+        var succeeded = false
         for attempt in 1...maxAttempts {
-            _ = try device.bulkWrite(payload, timeout: 1000)
-            if attempt == 1 {
-                print("[LY] Handshake sent (2048 bytes)")
+            do {
+                _ = try device.bulkWrite(payload, timeout: 1000)
+                if attempt == 1 {
+                    log("[LY] Handshake sent (2048 bytes)")
+                }
+
+                resp = try device.bulkRead(size: 512, timeout: 1000)
+                bytes = [UInt8](resp)
+            } catch {
+                log("[LY] Handshake transfer error (attempt \(attempt)/\(maxAttempts)): \(error)")
+                guard attempt < maxAttempts else {
+                    throw LYError.handshakeFailed
+                }
+                device.clearHalts()
+                _ = try? device.bulkRead(size: 512, timeout: 50)
+                Thread.sleep(forTimeInterval: notReadyDelay)
+                continue
             }
 
-            resp = try device.bulkRead(size: 512, timeout: 1000)
-            bytes = [UInt8](resp)
             if isNotReadyReply(bytes) {
                 guard attempt < maxAttempts else {
                     log("[LY] Device still not ready after \(attempt) attempts")
@@ -95,22 +113,32 @@ enum LYProtocol {
                 Thread.sleep(forTimeInterval: notReadyDelay)
                 continue
             }
-            break
-        }
 
-        print("[LY] Response: \(resp.count) bytes")
-        print("[LY] Hex (first 48): \(resp.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " "))")
+            log("[LY] Response: \(resp.count) bytes")
+            log("[LY] Hex (first 48): \(resp.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " "))")
 
-        // Validate
-        guard bytes.count >= 37,
-              bytes[0] == 3,
-              bytes[1] == 0xFF,
-              bytes[8] == 1
-        else {
+            if bytes.count >= 37,
+               bytes[0] == 3,
+               bytes[1] == 0xFF,
+               bytes[8] == 1
+            {
+                succeeded = true
+                break
+            }
+
             let b0 = bytes.count > 0 ? String(format: "%02x", bytes[0]) : "??"
             let b1 = bytes.count > 1 ? String(format: "%02x", bytes[1]) : "??"
             let b8 = bytes.count > 8 ? String(format: "%02x", bytes[8]) : "??"
-            print("[ERROR] Handshake validation failed: [0]=\(b0) [1]=\(b1) [8]=\(b8)")
+            log("[ERROR] Handshake validation failed (attempt \(attempt)/\(maxAttempts)): len=\(bytes.count) [0]=\(b0) [1]=\(b1) [8]=\(b8)")
+            guard attempt < maxAttempts else {
+                throw LYError.handshakeFailed
+            }
+            device.clearHalts()
+            _ = try? device.bulkRead(size: 512, timeout: 50)
+            Thread.sleep(forTimeInterval: notReadyDelay)
+        }
+
+        guard succeeded else {
             throw LYError.handshakeFailed
         }
 

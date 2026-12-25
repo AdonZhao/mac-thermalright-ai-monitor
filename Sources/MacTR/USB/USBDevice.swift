@@ -89,7 +89,9 @@ final class USBDevice: @unchecked Sendable {
             if active == 1 {
                 let detachResult = libusb_detach_kernel_driver(handle, i)
                 if detachResult == LIBUSB_SUCCESS.rawValue {
-                    print("[USB] Detached kernel driver from interface \(i)")
+                    log("[USB] Detached kernel driver from interface \(i)")
+                } else if detachResult != LIBUSB_ERROR_NOT_SUPPORTED.rawValue {
+                    log("[USB] Detach kernel driver failed on interface \(i) (code \(detachResult))")
                 }
                 // NOT_SUPPORTED (-12) is expected on macOS — ignore
             }
@@ -100,6 +102,7 @@ final class USBDevice: @unchecked Sendable {
         if configResult != LIBUSB_SUCCESS.rawValue
             && configResult != LIBUSB_ERROR_BUSY.rawValue
         {
+            log("[USB] Set configuration failed (code \(configResult))")
             throw USBError.configurationFailed(configResult)
         }
 
@@ -109,17 +112,19 @@ final class USBDevice: @unchecked Sendable {
         // Claim interface
         let claimResult = libusb_claim_interface(handle, interfaceNumber)
         if claimResult == LIBUSB_ERROR_BUSY.rawValue {
+            log("[USB] Claim interface \(interfaceNumber) busy")
             close()
             throw USBError.deviceBusy
         }
         guard claimResult == LIBUSB_SUCCESS.rawValue else {
+            log("[USB] Claim interface \(interfaceNumber) failed (code \(claimResult))")
             close()
             throw USBError.claimFailed(claimResult)
         }
 
-        print("[USB] Opened \(String(format: "%04x:%04x", VID, pid))"
-              + "  EP_OUT=0x\(String(format: "%02x", epOut))"
-              + "  EP_IN=0x\(String(format: "%02x", epIn))")
+        log("[USB] Opened \(String(format: "%04x:%04x", VID, pid))"
+            + "  EP_OUT=0x\(String(format: "%02x", epOut))"
+            + "  EP_IN=0x\(String(format: "%02x", epIn))")
     }
 
     func close() {
@@ -132,6 +137,26 @@ final class USBDevice: @unchecked Sendable {
             libusb_exit(context)
         }
         context = nil
+    }
+
+    func clearHalts() {
+        guard let handle else { return }
+        let outRes = libusb_clear_halt(handle, epOut)
+        if outRes != LIBUSB_SUCCESS.rawValue {
+            log("[USB] clear_halt EP_OUT=0x\(String(format: "%02x", epOut)) failed (code \(outRes))")
+        }
+        let inRes = libusb_clear_halt(handle, epIn)
+        if inRes != LIBUSB_SUCCESS.rawValue {
+            log("[USB] clear_halt EP_IN=0x\(String(format: "%02x", epIn)) failed (code \(inRes))")
+        }
+    }
+
+    @discardableResult
+    func reset() -> Int32 {
+        guard let handle else { return LIBUSB_ERROR_NO_DEVICE.rawValue }
+        let result = libusb_reset_device(handle)
+        log("[USB] libusb_reset_device returned \(result)")
+        return result
     }
 
     deinit {
