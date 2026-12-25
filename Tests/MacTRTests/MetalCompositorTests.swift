@@ -3,6 +3,7 @@
 // levels, 180° rotation, and produces valid 1920×480 JPEG output.
 
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import Metal
@@ -214,7 +215,7 @@ private func makeMetalSnapshot() -> DashboardSnapshot {
         #expect(diff.acceptable, Comment(rawValue: "rotate=true: \(diff)"))
     }
 
-    @Test("Metal renderToJPEG produces valid 1920x480 JPEG data")
+    @Test("Metal renderToJPEG produces valid baseline 1920x480 JPEG matching GPU frame")
     func metalProducesValidJPEG() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { return }
 
@@ -225,10 +226,110 @@ private func makeMetalSnapshot() -> DashboardSnapshot {
         let jpeg = try #require(renderer.renderMetalJPEGForTesting(
             snapshot: snapshot, layout: layout, t: metalT0, brightness: 5, rotate: false))
         #expect(jpeg.count > 10_000)
+        #expect(jpeg.count <= 650_000)
+
+        let bytes = [UInt8](jpeg)
+        #expect(bytes.count >= 4)
+        #expect(bytes[0] == 0xFF && bytes[1] == 0xD8)
+        #expect(bytes[bytes.count - 2] == 0xFF && bytes[bytes.count - 1] == 0xD9)
+        #expect(hasBaselineSOF0(bytes))
 
         let src = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
         let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
         #expect(decoded.width == Layout.width)
         #expect(decoded.height == Layout.height)
+
+        // Compare decoded JPEG pixels against raw Metal output AND against ImageIO's
+        // software JPEG to catch R<->B swaps or color-range/matrix shifts.
+        let gpuImg = try #require(renderer.renderMetalFrameForTesting(
+            snapshot: snapshot, layout: layout, t: metalT0, brightness: 5, rotate: false))
+        let refJPEG = try #require(JPEGEncoder.encodePreprocessed(gpuImg))
+        let refSrc = try #require(CGImageSourceCreateWithData(refJPEG as CFData, nil))
+        let refDecoded = try #require(CGImageSourceCreateImageAtIndex(refSrc, 0, nil))
+
+        let pa = readRGB(gpuImg)
+        let pb = readRGB(decoded)
+        let pr = readRGB(refDecoded)
+        #expect(pa.count == pb.count && !pa.isEmpty)
+        #expect(pa.count == pr.count)
+        var sumAbsRaw = 0
+        var sumAbsRef = 0
+        var within12Ref = 0
+        let channelCount = pa.count * 3 / 4
+        var i = 0
+        while i < pa.count {
+            for c in 0..<3 {
+                sumAbsRaw += abs(Int(pa[i + c]) - Int(pb[i + c]))
+                let errRef = abs(Int(pr[i + c]) - Int(pb[i + c]))
+                sumAbsRef += errRef
+                if errRef <= 12 { within12Ref += 1 }
+            }
+            i += 4
+        }
+        let maeRaw = Double(sumAbsRaw) / Double(channelCount)
+        let maeRef = Double(sumAbsRef) / Double(channelCount)
+        let pctWithin12Ref = Double(within12Ref) / Double(channelCount)
+        #expect(maeRaw < 3.0, Comment(rawValue: "HW JPEG vs raw MAE=\(maeRaw)"))
+        #expect(maeRef < 2.0, Comment(rawValue: "HW JPEG vs ImageIO MAE=\(maeRef) pct<=12=\(pctWithin12Ref)"))
+        #expect(pctWithin12Ref > 0.98, Comment(rawValue: "HW JPEG vs ImageIO MAE=\(maeRef) pct<=12=\(pctWithin12Ref)"))
     }
+
+    @Test("HardwareJPEGEncoder steps quality down to honour maxBytes")
+    func hardwareJPEGEncoderRespectsMaxBytes() throws {
+        guard let encoder = HardwareJPEGEncoder(width: Layout.width, height: Layout.height) else {
+            return
+        }
+        let renderer = MonitorRenderer()
+        let snapshot = makeMetalSnapshot()
+        let layout = LayoutPreset.codexFocus.layout
+        let gpuImg = try #require(renderer.renderMetalFrameForTesting(
+            snapshot: snapshot, layout: layout, t: metalT0, brightness: 5, rotate: false))
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var pbOpt: CVPixelBuffer?
+        let st = CVPixelBufferCreate(
+            kCFAllocatorDefault, Layout.width, Layout.height,
+            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+        #expect(st == kCVReturnSuccess)
+        let pb = try #require(pbOpt)
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb),
+           let ctx = CGContext(
+            data: base, width: Layout.width, height: Layout.height,
+            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.premultipliedFirst.rawValue) {
+            ctx.draw(gpuImg, in: CGRect(x: 0, y: 0, width: Layout.width, height: Layout.height))
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        let full = try #require(encoder.encode(pb, maxBytes: 650_000))
+        let capped = try #require(encoder.encode(pb, maxBytes: 90_000))
+        #expect(hasBaselineSOF0([UInt8](full)))
+        #expect(hasBaselineSOF0([UInt8](capped)))
+        #expect(capped.count <= 90_000 || capped.count < full.count)
+    }
+}
+
+private func hasBaselineSOF0(_ bytes: [UInt8]) -> Bool {
+    var i = 2
+    while i + 3 < bytes.count {
+        if bytes[i] != 0xFF { i += 1; continue }
+        while i < bytes.count && bytes[i] == 0xFF { i += 1 }
+        guard i < bytes.count else { break }
+        let marker = bytes[i]
+        i += 1
+        if marker == 0xD9 || marker == 0xDA { break }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { continue }
+        if marker == 0xC0 { return true }
+        guard i + 1 < bytes.count else { break }
+        let segLen = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+        i += segLen
+    }
+    return false
 }

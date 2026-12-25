@@ -3,14 +3,15 @@
 // Combines staticBase, animated agent tints (SDF rounded rects), columnsImage,
 // Pikachu + lightning bolts (SDF segments), pre-rendered Bongo Cat states,
 // 1Hz cached clock texture, 256-entry sRGB brightness LUT, and 180° rotation
-// into a single Metal compute pass writing into a unified-memory RGBX buffer
-// (`MTLStorageModeShared` + `CGImageAlphaInfo.noneSkipLast`) for direct
-// AppleJPEG encoding with zero extra CPU copies.
+// into a single Metal compute pass writing directly into an IOSurface-backed
+// BGRA `CVPixelBuffer` (`MTLPixelFormat.bgra8Unorm`) for zero-copy hardware
+// JPEG encoding via VideoToolbox (with transparent ImageIO fallback).
 //
 // Serialized externally by `MonitorRenderer.renderMutex`.
 
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 import Metal
 
@@ -98,11 +99,14 @@ final class MetalFrameCompositor: @unchecked Sendable {
     private let bongoTapBTex: MTLTexture
     private let clockTex: MTLTexture
 
-    private let outputBuffer: MTLBuffer
+    private let outputPixelBuffer: CVPixelBuffer
+    private let outputTexture: MTLTexture
     private let outputBytesPerRow: Int
-    private let outputByteCount: Int
+    private let hardwareJPEG: HardwareJPEGEncoder?
     private var lutBuffers: [Int: MTLBuffer] = [:]
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    var usesHardwareJPEG: Bool { hardwareJPEG != nil }
 
     // Small reusable CGContext for the 1Hz clock overlay
     private var clockCtx: CGContext?
@@ -157,9 +161,9 @@ final class MetalFrameCompositor: @unchecked Sendable {
         texture2d<float, access::read>   bongoTapA   [[texture(4)]],
         texture2d<float, access::read>   bongoTapB   [[texture(5)]],
         texture2d<float, access::read>   clockTex    [[texture(6)]],
+        texture2d<float, access::write>  outTex      [[texture(7)]],
         constant CompositeUniforms&      u           [[buffer(0)]],
         constant uchar*                  lut         [[buffer(1)]],
-        device uchar4*                   outPixels   [[buffer(2)]],
         uint2                            gid         [[thread_position_in_grid]])
     {
         uint w = uint(u.canvas.x);
@@ -259,7 +263,7 @@ final class MetalFrameCompositor: @unchecked Sendable {
             }
         }
 
-        // 7. Quantize, apply exact sRGB brightness LUT, write opaque RGBX
+        // 7. Quantize, apply exact sRGB brightness LUT, write opaque BGRA via IOSurface texture
         uchar r = uchar(clamp(rint(rgb.r * 255.0f), 0.0f, 255.0f));
         uchar g = uchar(clamp(rint(rgb.g * 255.0f), 0.0f, 255.0f));
         uchar b = uchar(clamp(rint(rgb.b * 255.0f), 0.0f, 255.0f));
@@ -268,7 +272,7 @@ final class MetalFrameCompositor: @unchecked Sendable {
             g = lut[g];
             b = lut[b];
         }
-        outPixels[gid.y * w + gid.x] = uchar4(r, g, b, 255);
+        outTex.write(float4(float(r) / 255.0f, float(g) / 255.0f, float(b) / 255.0f, 1.0f), gid);
     }
     """#
 
@@ -284,8 +288,6 @@ final class MetalFrameCompositor: @unchecked Sendable {
         self.device = device
         self.commandQueue = queue
         self.pipeline = pipeline
-        self.outputBytesPerRow = w * 4
-        self.outputByteCount = w * h * 4
 
         guard let staticTex = Self.makeTexture(device: device, width: w, height: h),
               let columnsTex = Self.makeTexture(device: device, width: w, height: h),
@@ -293,7 +295,15 @@ final class MetalFrameCompositor: @unchecked Sendable {
               let bongoTapATex = Self.makeTexture(device: device, width: Self.bongoWidth, height: Self.bongoHeight),
               let bongoTapBTex = Self.makeTexture(device: device, width: Self.bongoWidth, height: Self.bongoHeight),
               let clockTex = Self.makeTexture(device: device, width: Self.clockWidth, height: Self.clockHeight),
-              let outBuf = device.makeBuffer(length: outputByteCount, options: .storageModeShared)
+              let outPB = Self.makeOutputPixelBuffer(width: w, height: h),
+              let surface = CVPixelBufferGetIOSurface(outPB)?.takeUnretainedValue()
+        else { return nil }
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        outDesc.usage = [.shaderWrite]
+        outDesc.storageMode = .shared
+        guard let outTex = device.makeTexture(descriptor: outDesc, iosurface: surface, plane: 0)
         else { return nil }
 
         self.staticTex = staticTex
@@ -302,7 +312,10 @@ final class MetalFrameCompositor: @unchecked Sendable {
         self.bongoTapATex = bongoTapATex
         self.bongoTapBTex = bongoTapBTex
         self.clockTex = clockTex
-        self.outputBuffer = outBuf
+        self.outputPixelBuffer = outPB
+        self.outputTexture = outTex
+        self.outputBytesPerRow = CVPixelBufferGetBytesPerRow(outPB)
+        self.hardwareJPEG = HardwareJPEGEncoder(width: w, height: h)
 
         // Upload Pikachu sprite once
         if let pika = PikachuAsset.image,
@@ -323,6 +336,27 @@ final class MetalFrameCompositor: @unchecked Sendable {
         Self.renderAndUploadBongo(texture: bongoTapBTex, tapping: true, phase: false, drawer: bongoDrawer)
 
         log("[Metal] GPU compositor initialized on \(device.name)")
+    }
+
+    private static func makeOutputPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:],
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        guard status == kCVReturnSuccess, let buffer = pb else { return nil }
+        // Tag as sRGB + BT.601 so VideoToolbox's hardware JPEG encoder uses the
+        // JFIF-standard BT.601 YCbCr matrix instead of defaulting to BT.709.
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_601_4, .shouldPropagate)
+        return buffer
     }
 
     private static func makeTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
@@ -435,9 +469,9 @@ final class MetalFrameCompositor: @unchecked Sendable {
         encoder.setTexture(bongoTapATex, index: 4)
         encoder.setTexture(bongoTapBTex, index: 5)
         encoder.setTexture(clockTex, index: 6)
+        encoder.setTexture(outputTexture, index: 7)
         encoder.setBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
         encoder.setBuffer(lutBuf, offset: 0, index: 1)
-        encoder.setBuffer(outputBuffer, offset: 0, index: 2)
 
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(width: Layout.width, height: Layout.height, depth: 1)
@@ -448,23 +482,37 @@ final class MetalFrameCompositor: @unchecked Sendable {
         return cmdBuf.status == .completed
     }
 
-    /// Composite on GPU and encode directly to JPEG from the shared Metal buffer.
-    /// Zero-copy: the borrowed CGDataProvider never escapes this autoreleasepool.
+    /// Composite on GPU directly into the IOSurface-backed BGRA CVPixelBuffer
+    /// and encode to JPEG via VideoToolbox hardware encoder (zero CPU copies),
+    /// falling back transparently to ImageIO if hardware encoding is unavailable.
     func renderToJPEG(uniforms: CompositeUniforms, brightness: Int,
                       maxBytes: Int = 650_000) -> Data? {
         guard dispatch(uniforms: uniforms, brightness: brightness) else { return nil }
+        if let hw = hardwareJPEG,
+           let data = hw.encode(outputPixelBuffer, maxBytes: maxBytes) {
+            return data
+        }
+
+        // Software ImageIO fallback borrowing the IOSurface buffer directly.
+        CVPixelBufferLockBaseAddress(outputPixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(outputPixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(outputPixelBuffer) else { return nil }
+        let byteCount = outputBytesPerRow * Layout.height
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.noneSkipFirst.rawValue)
         return autoreleasepool {
             guard let provider = CGDataProvider(
                 dataInfo: nil,
-                data: outputBuffer.contents(),
-                size: outputByteCount,
+                data: base,
+                size: byteCount,
                 releaseData: { _, _, _ in }),
                   let image = CGImage(
                     width: Layout.width, height: Layout.height,
                     bitsPerComponent: 8, bitsPerPixel: 32,
                     bytesPerRow: outputBytesPerRow,
                     space: colorSpace,
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                    bitmapInfo: bitmapInfo,
                     provider: provider, decode: nil, shouldInterpolate: false,
                     intent: .defaultIntent)
             else { return nil }
@@ -475,14 +523,23 @@ final class MetalFrameCompositor: @unchecked Sendable {
     /// Composite on GPU and return a self-owned CGImage copy (safe to retain across frames).
     func renderToCGImage(uniforms: CompositeUniforms, brightness: Int) -> CGImage? {
         guard dispatch(uniforms: uniforms, brightness: brightness) else { return nil }
-        let data = Data(bytes: outputBuffer.contents(), count: outputByteCount)
+        CVPixelBufferLockBaseAddress(outputPixelBuffer, .readOnly)
+        guard let base = CVPixelBufferGetBaseAddress(outputPixelBuffer) else {
+            CVPixelBufferUnlockBaseAddress(outputPixelBuffer, .readOnly)
+            return nil
+        }
+        let data = Data(bytes: base, count: outputBytesPerRow * Layout.height)
+        CVPixelBufferUnlockBaseAddress(outputPixelBuffer, .readOnly)
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.noneSkipFirst.rawValue)
         return CGImage(
             width: Layout.width, height: Layout.height,
             bitsPerComponent: 8, bitsPerPixel: 32,
             bytesPerRow: outputBytesPerRow,
             space: colorSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            bitmapInfo: bitmapInfo,
             provider: provider, decode: nil, shouldInterpolate: false,
             intent: .defaultIntent)
     }
