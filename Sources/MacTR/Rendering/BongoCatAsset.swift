@@ -7,12 +7,21 @@ import Foundation
 import ImageIO
 
 enum BongoCatAsset {
-    nonisolated(unsafe) static let image: CGImage? = {
+    static let image: CGImage? = {
         guard let data = Data(base64Encoded: base64PNG),
               let src = CGImageSourceCreateWithData(data as CFData, nil),
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
         else { return nil }
-        return img
+        // Pre-decode PNG into an uncompressed RGBA bitmap so CoreGraphics does
+        // not re-run zlib inflate on every animated frame.
+        guard let ctx = CGContext(
+            data: nil, width: img.width, height: img.height,
+            bitsPerComponent: 8, bytesPerRow: img.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return img }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        return ctx.makeImage() ?? img
     }()
 
     private static let base64PNG =

@@ -185,6 +185,7 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     // renderScene() (main-thread preview) both format.
     private let formatterLock = NSLock()
     private var clockCache: (second: Int, string: String)?
+    private var dateCache: (minute: Int, date: String, weekday: String)?
     private let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US")
@@ -216,10 +217,17 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
     }
 
     func formattedDate(t: Double) -> (date: String, weekday: String) {
-        let date = Date(timeIntervalSince1970: t)
+        let minute = Int(t) / 60
         formatterLock.lock()
         defer { formatterLock.unlock() }
-        return (dateFormatter.string(from: date), weekdayFormatter.string(from: date))
+        if let cached = dateCache, cached.minute == minute {
+            return (cached.date, cached.weekday)
+        }
+        let date = Date(timeIntervalSince1970: t)
+        let dateStr = dateFormatter.string(from: date)
+        let weekdayStr = weekdayFormatter.string(from: date)
+        dateCache = (minute, dateStr, weekdayStr)
+        return (dateStr, weekdayStr)
     }
 
     // Test mode (--test-flash): force visible agent columns into the flashing state
@@ -344,14 +352,19 @@ final class MonitorRenderer: FrameRenderer, @unchecked Sendable {
         let agents = _snapshot.agents
         lock.unlock()
 
-        let kinds = layout.enabledKinds
-        if kinds.contains(.cpu), layout.showMascots, cpuTotal > 55 {
-            return true
+        for slot in layout.slots {
+            switch slot.kind {
+            case .cpu:
+                if layout.showMascots, cpuTotal > 55 { return true }
+            case .claude:
+                if agents.claude.isWorking || agents.claude.needsAttention { return true }
+            case .codex:
+                if agents.codex.isWorking || agents.codex.needsAttention { return true }
+            default:
+                break
+            }
         }
-        return layout.enabledAgents.contains { kind in
-            let u = agents[kind]
-            return u.isWorking || u.needsAttention
-        }
+        return false
     }
 
     private func metricsLoop() {

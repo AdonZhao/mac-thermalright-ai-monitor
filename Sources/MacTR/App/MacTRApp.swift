@@ -188,6 +188,7 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var versionMenuItem: NSMenuItem!
     private var reconnectItem: NSMenuItem!
     private var updateTimer: Timer?
+    private var lastIconDisconnected: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         log("[*] MacTR starting...")
@@ -254,7 +255,10 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func updateIcon() {
         guard let button = statusItem.button else { return }
-        button.image = makeIcon(disconnected: !appState.isConnected)
+        let disconnected = !appState.isConnected
+        guard disconnected != lastIconDisconnected else { return }
+        lastIconDisconnected = disconnected
+        button.image = makeIcon(disconnected: disconnected)
     }
 
     /// Draw menu bar icon manually. Connected = white display. Disconnected = display + red badge.

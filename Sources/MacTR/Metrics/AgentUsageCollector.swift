@@ -141,6 +141,23 @@ final class AgentUsageCollector: @unchecked Sendable {
     private var codexQuotaCache: (used: Double, resets: Date?)?
     private var codexQuotaTS = ""            // newest reading's timestamp seen so far
     private var codexQuotaLastScan: Date?
+    /// Per-file version already scanned for `used_percent` so unchanged files
+    /// (including sessions that never emit rate limits) are never re-read.
+    private var codexQuotaScanned: [String: TranscriptVersion] = [:]
+    /// Observability for tests.
+    private(set) var quotaFileScans = 0
+
+    // Reusable formatters (metricsQueue-confined)
+    private let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    private let codexDirFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy/MM/dd"
+        return f
+    }()
 
     func collect() -> AgentsSnapshot {
         collect(enabled: Set(AgentKind.allCases))
@@ -160,9 +177,7 @@ final class AgentUsageCollector: @unchecked Sendable {
     /// UTC ISO8601 ("...Z"), so "today" = lexical compare against the local
     /// midnight rendered in UTC.
     private func rolloverIfNeeded() {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        let key = df.string(from: Date())
+        let key = dayFormatter.string(from: Date())
         guard key != dayKey else { return }
         dayKey = key
 
@@ -198,10 +213,9 @@ final class AgentUsageCollector: @unchecked Sendable {
             for file in (try? fm.contentsOfDirectory(atPath: dirPath)) ?? [] {
                 guard file.hasSuffix(".jsonl") else { continue }
                 let path = dirPath + "/" + file
-                guard let attrs = try? fm.attributesOfItem(atPath: path),
-                      let mtime = attrs[.modificationDate] as? Date
-                else { continue }
-                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                guard let st = fileStat(path) else { continue }
+                let mtime = st.mtime
+                let size = st.size
                 // Latest session overall (any day) — drives the activity/project
                 // display so the column isn't blank on a day with no runs yet
                 if mtime > latestMtime { latestMtime = mtime; latestPath = path; latestSize = size }
@@ -492,12 +506,10 @@ final class AgentUsageCollector: @unchecked Sendable {
         // plus older days only to locate the most recent session for the
         // activity/quota display when nothing has run today.
         let todayStart = Calendar.current.startOfDay(for: Date())
-        let df = DateFormatter()
-        df.dateFormat = "yyyy/MM/dd"
         var dirs: [String] = []
         for back in 0..<14 {
             if let d = Calendar.current.date(byAdding: .day, value: -back, to: Date()) {
-                dirs.append(root + "/" + df.string(from: d))
+                dirs.append(root + "/" + codexDirFormatter.string(from: d))
             }
         }
 
@@ -509,10 +521,9 @@ final class AgentUsageCollector: @unchecked Sendable {
             for file in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
                 guard file.hasSuffix(".jsonl") else { continue }
                 let path = dir + "/" + file
-                guard let attrs = try? fm.attributesOfItem(atPath: path),
-                      let mtime = attrs[.modificationDate] as? Date
-                else { continue }
-                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                guard let st = fileStat(path) else { continue }
+                let mtime = st.mtime
+                let size = st.size
                 // Latest session overall — drives activity/quota display
                 if mtime > latestMtime { latestMtime = mtime; latestPath = path; latestSize = size }
 
@@ -670,23 +681,29 @@ final class AgentUsageCollector: @unchecked Sendable {
     /// slowly; lines without a populated primary don't contain "used_percent" and are
     /// rejected cheaply, so the reversed scan stops at each file's newest reading fast.
     private func updateCodexQuota() {
-        if let last = codexQuotaLastScan, Date().timeIntervalSince(last) < 20,
-           codexQuotaCache != nil { return }
+        // Throttle even when codexQuotaCache is still nil: when current sessions
+        // don't emit `used_percent`, re-scanning every 2s burns a full CPU core.
+        if let last = codexQuotaLastScan, Date().timeIntervalSince(last) < 20 { return }
         codexQuotaLastScan = Date()
 
         let root = home + "/.codex/sessions"
-        let df = DateFormatter(); df.dateFormat = "yyyy/MM/dd"
         let cutoff = Date().addingTimeInterval(-3 * 86400)
+        var seenPaths: Set<String> = []
         for back in 0..<4 {
             guard let day = Calendar.current.date(byAdding: .day, value: -back, to: Date())
             else { continue }
-            let dir = root + "/" + df.string(from: day)
+            let dir = root + "/" + codexDirFormatter.string(from: day)
             for file in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
                 guard file.hasSuffix(".jsonl") else { continue }
                 let path = dir + "/" + file
-                guard let attrs = try? fm.attributesOfItem(atPath: path),
-                      let mtime = attrs[.modificationDate] as? Date, mtime >= cutoff
-                else { continue }
+                guard let st = fileStat(path), st.mtime >= cutoff else { continue }
+                seenPaths.insert(path)
+
+                let version = TranscriptVersion(path: path, size: st.size, mtime: st.mtime)
+                if codexQuotaScanned[path] == version { continue }
+                codexQuotaScanned[path] = version
+                quotaFileScans += 1
+
                 // First (newest) populated reading in this file; update global if newer
                 guard let line = lastLine(path: path, containing: "used_percent"),
                       let obj = parseJSON(line),
@@ -706,6 +723,7 @@ final class AgentUsageCollector: @unchecked Sendable {
                 }
             }
         }
+        codexQuotaScanned = codexQuotaScanned.filter { seenPaths.contains($0.key) }
     }
 
     /// Sum per-request deltas (`last_token_usage`), NOT `total_token_usage`:
@@ -830,6 +848,16 @@ final class AgentUsageCollector: @unchecked Sendable {
 
     // MARK: - File Helpers
 
+    /// Fast POSIX stat replacing FileManager.attributesOfItem (which queries
+    /// extended attributes and bridges NSURL/NSDictionary per file).
+    private func fileStat(_ path: String) -> (mtime: Date, size: UInt64)? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        let sec = Double(st.st_mtimespec.tv_sec)
+            + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        return (Date(timeIntervalSince1970: sec), UInt64(max(0, st.st_size)))
+    }
+
     /// Feed complete NEW lines (since the stored offset) matching `prefilter`
     /// to `handler`, then advance the offset past the last complete line.
     private func consumeNewLines(path: String, size: UInt64,
@@ -847,28 +875,28 @@ final class AgentUsageCollector: @unchecked Sendable {
         guard let lastNL = data.lastIndex(of: UInt8(ascii: "\n")) else { return }
         offsets[path] = offset + UInt64(lastNL) + 1
 
+        let prefilterBytes = Data(prefilter.utf8)
         let complete = data[data.startIndex...lastNL]
         for chunk in complete.split(separator: UInt8(ascii: "\n")) {
-            guard let line = String(data: Data(chunk), encoding: .utf8),
-                  line.contains(prefilter)
+            guard chunk.range(of: prefilterBytes) != nil,
+                  let line = String(data: chunk, encoding: .utf8)
             else { continue }
             handler(line)
         }
     }
 
-    /// Newest line containing `needle`, scanning backwards from EOF in chunks.
-    /// Session transcripts run to tens of MB but the line we want sits within a
-    /// megabyte of the end, so reading the whole file to find it costs ~10x more
-    /// memory than the answer is worth. Chunked scanning keeps the peak at
-    /// `chunk` bytes no matter how large the file grows.
+    /// Newest line containing `needle`, scanning backwards from EOF in chunks
+    /// using raw byte search so non-matching 256KB chunks never decode UTF-8.
     private func lastLine(path: String, containing needle: String,
                           chunk: Int = 256 * 1024,
                           maxScan: Int = 4 * 1024 * 1024) -> String? {
-        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        let needleBytes = Data(needle.utf8)
+        guard !needleBytes.isEmpty, let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
         guard size > 0 else { return nil }
 
+        let nl = UInt8(ascii: "\n")
         var end = size                      // exclusive upper bound of the window
         var scanned = 0
         // Carry the partial line at the window's start into the next (earlier)
@@ -888,20 +916,29 @@ final class AgentUsageCollector: @unchecked Sendable {
             if start == 0 {
                 bodyStart = data.startIndex
                 carry = Data()
-            } else if let firstNL = data.firstIndex(of: UInt8(ascii: "\n")) {
+            } else if let firstNL = data.firstIndex(of: nl) {
                 bodyStart = data.index(after: firstNL)
-                carry = data[data.startIndex..<firstNL]
+                carry = Data(data[data.startIndex..<firstNL])
             } else {
                 carry = data          // no newline at all — keep growing the carry
                 end = start
                 continue
             }
 
-            for chunkLine in data[bodyStart...].split(separator: UInt8(ascii: "\n")).reversed() {
-                guard let line = String(data: Data(chunkLine), encoding: .utf8),
-                      line.contains(needle)
-                else { continue }
-                return line
+            var searchEnd = data.endIndex
+            while searchEnd > bodyStart {
+                guard let match = data.range(of: needleBytes, options: .backwards,
+                                             in: bodyStart..<searchEnd)
+                else { break }
+                let lineStart = data[bodyStart..<match.lowerBound]
+                    .lastIndex(of: nl)
+                    .map { data.index(after: $0) } ?? bodyStart
+                let lineEnd = data[match.upperBound..<data.endIndex]
+                    .firstIndex(of: nl) ?? data.endIndex
+                if let line = String(data: data[lineStart..<lineEnd], encoding: .utf8) {
+                    return line
+                }
+                searchEnd = lineStart > bodyStart ? data.index(before: lineStart) : bodyStart
             }
             end = start
         }

@@ -46,6 +46,7 @@ enum JPEGEncoder {
 
             // 180° rotation
             rotatedCtx.saveGState()
+            rotatedCtx.setBlendMode(.copy)
             rotatedCtx.translateBy(x: CGFloat(w), y: CGFloat(h))
             rotatedCtx.scaleBy(x: -1, y: -1)
             rotatedCtx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -122,19 +123,44 @@ enum JPEGEncoder {
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         }
-        guard let ctx = brightnessCtx, let data = ctx.data else { return nil }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let ctx = brightnessCtx, let dstData = ctx.data else { return nil }
 
-        var buffer = vImage_Buffer(data: data, height: vImagePixelCount(h),
-                                   width: vImagePixelCount(w), rowBytes: ctx.bytesPerRow)
         // Tables apply to bytes in memory order — RGBA here, so the brightness
         // curve goes on the first three and alpha keeps the identity table.
         let lut = brightnessLUT(level: level)
-        guard vImageTableLookUp_ARGB8888(&buffer, &buffer, lut, lut, lut,
-                                         Self.identityLUT,
-                                         vImage_Flags(kvImageNoFlags))
-            == kvImageNoError
-        else { return nil }
+        let flags = vImage_Flags(kvImageDoNotTile)
+        var dstBuffer = vImage_Buffer(data: dstData, height: vImagePixelCount(h),
+                                      width: vImagePixelCount(w), rowBytes: ctx.bytesPerRow)
+
+        let byteOrder = image.bitmapInfo.intersection(.byteOrderMask)
+        let isRGBA8888 = image.bitsPerComponent == 8
+            && image.bitsPerPixel == 32
+            && (image.alphaInfo == .premultipliedLast || image.alphaInfo == .noneSkipLast)
+            && (byteOrder == .byteOrderDefault || byteOrder == .byteOrder32Big)
+
+        if isRGBA8888,
+           let cfData = image.dataProvider?.data,
+           CFDataGetLength(cfData) >= image.bytesPerRow * h,
+           let srcPtr = CFDataGetBytePtr(cfData) {
+            var srcBuffer = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: srcPtr),
+                height: vImagePixelCount(h),
+                width: vImagePixelCount(w),
+                rowBytes: image.bytesPerRow)
+            guard vImageTableLookUp_ARGB8888(&srcBuffer, &dstBuffer, lut, lut, lut,
+                                             Self.identityLUT, flags)
+                == kvImageNoError
+            else { return nil }
+        } else {
+            ctx.saveGState()
+            ctx.setBlendMode(.copy)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.restoreGState()
+            guard vImageTableLookUp_ARGB8888(&dstBuffer, &dstBuffer, lut, lut, lut,
+                                             Self.identityLUT, flags)
+                == kvImageNoError
+            else { return nil }
+        }
 
         return ctx.makeImage()
     }
