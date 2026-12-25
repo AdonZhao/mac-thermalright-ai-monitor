@@ -2,7 +2,7 @@
 //
 // Sections: Layout | Display & Perf | General | Device & About
 //
-// Window size is declared once here (`.frame(width: 740, height: 560)`) so
+// Window size is declared once here (`.frame(width: 820, height: 560)`) so
 // `MacTRApp.makeSettingsWindow()` sizes directly from SwiftUI's `fittingSize`.
 // Live connection stats (`frameCount` / `lastFrameSize`) are isolated inside
 // `DeviceStatisticsSection` so ticking stats never re-render the sidebar or
@@ -60,7 +60,7 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             SettingsSidebar(state: state, selection: $selection)
-                .frame(width: 198)
+                .frame(width: 190)
 
             Rectangle()
                 .fill(SwiftUI.Color.primary.opacity(0.08))
@@ -87,7 +87,7 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(SwiftUI.Color(nsColor: .windowBackgroundColor))
         }
-        .frame(width: 740, height: 560)
+        .frame(width: 820, height: 560)
     }
 }
 
@@ -337,22 +337,13 @@ private struct CardDivider: View {
 private struct LayoutSettingsPane: View {
     @Bindable var state: AppState
     @State private var selectedKind: PanelKind?
-    @State private var draggingKind: PanelKind?
 
     private var frames: [PanelFrame] {
         state.layout.resolveFrames()
     }
 
-    private var availableKinds: [PanelKind] {
-        PanelKind.allCases.filter { !state.layout.enabledKinds.contains($0) }
-    }
-
-    private var atMaxPanels: Bool {
-        state.layout.slots.count >= DashboardLayout.maxPanels
-    }
-
     var body: some View {
-        LivePreviewCard(
+        LayoutEditorCard(
             state: state,
             frames: frames,
             selectedKind: $selectedKind
@@ -392,88 +383,589 @@ private struct LayoutSettingsPane: View {
                 }
             }
         }
+    }
+}
 
-        SettingsCard("Panels (Left → Right)") {
-            VStack(spacing: 6) {
-                ForEach(Array(state.layout.slots.enumerated()), id: \.element.id) { index, slot in
-                    let frameWidth = frames.first(where: { $0.kind == slot.kind })?.w ?? 0
-                    PanelSlotRow(
+private struct LayoutEditorCard: View {
+    @Bindable var state: AppState
+    let frames: [PanelFrame]
+    @Binding var selectedKind: PanelKind?
+
+    @State private var liveImage: CGImage?
+    @State private var hoveredKind: PanelKind?
+    @State private var hoveredDivider: Int?
+
+    // Drag-to-reorder state
+    @State private var draggingKind: PanelKind?
+    @State private var dragStartLayout: DashboardLayout?
+    @State private var dragStartFrame: PanelFrame?
+    @State private var dragTranslationX: CGFloat = 0
+
+    // Drag-to-resize state
+    @State private var resizingDivider: Int?
+    @State private var resizeBaselineLayout: DashboardLayout?
+    @State private var resizeBaselineWidths: [Int] = []
+
+    // Throttled live preview timestamp (avoids flooding DisplayEngine/USB mid-drag)
+    @State private var lastPreviewPush: Date = .distantPast
+
+    private var isInteracting: Bool {
+        draggingKind != nil || resizingDivider != nil
+    }
+
+    private var availableKinds: [PanelKind] {
+        PanelKind.allCases.filter { !state.layout.enabledKinds.contains($0) }
+    }
+
+    private var atMaxPanels: Bool {
+        state.layout.slots.count >= DashboardLayout.maxPanels
+    }
+
+    private var selectedSlotIndex: Int? {
+        guard let selectedKind else { return nil }
+        return state.layout.slots.firstIndex(where: { $0.kind == selectedKind })
+    }
+
+    private var statusHint: String {
+        if let div = resizingDivider, div >= 0, div + 1 < frames.count {
+            let left = frames[div]
+            let right = frames[div + 1]
+            return "Resizing \(left.kind.shortName) (\(left.w)px) ↔ \(right.kind.shortName) (\(right.w)px)"
+        }
+        if let kind = draggingKind {
+            return "Dragging \(kind.displayName) — drop to reorder"
+        }
+        return "Drag panels to reorder · Drag dividers to resize · Hover × to remove"
+    }
+
+    var body: some View {
+        SettingsCard("Layout Editor") {
+            HStack(spacing: 8) {
+                Text("1920 × 480")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule(style: .continuous).fill(SwiftUI.Color.primary.opacity(0.06)))
+
+                if state.layout.hasCustomWeights {
+                    Button("Reset Widths") {
+                        state.layout = state.layout.resettingCustomWidths()
+                        state.applySettings()
+                        refreshImage()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Button {
+                    refreshImage()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh preview")
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 10) {
+                // Interactive 4:1 Live Preview Canvas
+                GeometryReader { geo in
+                    let scaleX = geo.size.width / CGFloat(Layout.width)
+                    let scaleY = geo.size.height / CGFloat(Layout.height)
+
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(SwiftUI.Color(red: 10/255, green: 12/255, blue: 20/255))
+
+                        if let image = liveImage {
+                            Image(decorative: image, scale: 1.0)
+                                .resizable()
+                                .interpolation(.high)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        } else {
+                            LayoutPreviewFallback(frames: frames)
+                        }
+
+                        // Draggable panel overlays
+                        ForEach(frames, id: \.kind) { frame in
+                            panelOverlay(
+                                frame: frame,
+                                canvasWidth: geo.size.width,
+                                scaleX: scaleX,
+                                scaleY: scaleY
+                            )
+                        }
+
+                        // Resizable divider handles sitting above panel overlays
+                        ForEach(0..<max(0, frames.count - 1), id: \.self) { idx in
+                            dividerHandle(
+                                index: idx,
+                                canvasHeight: geo.size.height,
+                                scaleX: scaleX
+                            )
+                        }
+                    }
+                    .coordinateSpace(name: "previewCanvas")
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(SwiftUI.Color.primary.opacity(0.18), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+                }
+                .aspectRatio(4.0, contentMode: .fit)
+                .task {
+                    refreshImage()
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(1))
+                        guard !Task.isCancelled else { break }
+                        if !isInteracting {
+                            refreshImage()
+                        }
+                    }
+                }
+                .onChange(of: state.layout) {
+                    if !isInteracting { refreshImage() }
+                }
+                .onChange(of: state.brightness) {
+                    if !isInteracting { refreshImage() }
+                }
+                .onChange(of: state.rotateDisplay) {
+                    if !isInteracting { refreshImage() }
+                }
+                .onChange(of: state.jpegQuality) {
+                    if !isInteracting { refreshImage() }
+                }
+
+                // Dynamic hint line
+                HStack(spacing: 6) {
+                    Image(systemName: isInteracting ? "arrow.left.and.right" : "hand.draw")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(isInteracting ? SwiftUI.Color.accentColor : SwiftUI.Color.secondary)
+                    Text(statusHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(isInteracting ? SwiftUI.Color.primary : SwiftUI.Color.secondary)
+                        .monospacedDigit()
+                    Spacer()
+                }
+
+                // Compact Selected Panel Strip
+                if let index = selectedSlotIndex,
+                   index < state.layout.slots.count {
+                    let slot = state.layout.slots[index]
+                    let frameW = frames.first(where: { $0.kind == slot.kind })?.w ?? 0
+                    selectedPanelStrip(
                         slot: slot,
                         index: index,
                         count: state.layout.slots.count,
-                        pixelWidth: frameWidth,
-                        isSelected: selectedKind == slot.kind,
-                        onSelect: {
-                            selectedKind = (selectedKind == slot.kind) ? nil : slot.kind
-                        },
-                        onWidthChange: { newWidth in
-                            guard index < state.layout.slots.count else { return }
-                            state.layout.slots[index].width = newWidth
-                            state.applySettings()
-                        },
-                        onMoveUp: { moveSlot(from: index, to: index - 1) },
-                        onMoveDown: { moveSlot(from: index, to: index + 1) },
-                        onRemove: { removeSlot(at: index) }
-                    )
-                    .draggable(slot.kind.rawValue) {
-                        Label(slot.kind.displayName, systemImage: "rectangle.split.3x1")
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .dropDestination(for: String.self) { items, _ in
-                        guard let raw = items.first,
-                              let sourceKind = PanelKind(rawValue: raw),
-                              let fromIndex = state.layout.slots.firstIndex(where: { $0.kind == sourceKind }),
-                              fromIndex != index
-                        else { return false }
-                        let moved = state.layout.slots.remove(at: fromIndex)
-                        state.layout.slots.insert(moved, at: index)
-                        state.applySettings()
-                        draggingKind = nil
-                        return true
-                    } isTargeted: { targeted in
-                        draggingKind = targeted ? slot.kind : nil
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                draggingKind == slot.kind ? SwiftUI.Color.accentColor : SwiftUI.Color.clear,
-                                lineWidth: 1.5
-                            )
+                        pixelWidth: frameW
                     )
                 }
 
-                if !availableKinds.isEmpty {
-                    HStack(spacing: 10) {
-                        Menu {
+                CardDivider()
+
+                // 1-Click Add Panel Chip Bar
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Add Panel")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        if atMaxPanels {
+                            Text("Max \(DashboardLayout.maxPanels) panels")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        } else if availableKinds.isEmpty {
+                            Text("All panels added")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                    }
+
+                    if !availableKinds.isEmpty {
+                        FlowRow(spacing: 6) {
                             ForEach(availableKinds) { kind in
                                 Button {
                                     addSlot(kind)
                                 } label: {
-                                    Text(kind.displayName)
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(.secondary)
+                                        Circle()
+                                            .fill(swiftUIColor(for: kind))
+                                            .frame(width: 7, height: 7)
+                                        Text(kind.displayName)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(SwiftUI.Color.primary.opacity(0.055))
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(SwiftUI.Color.primary.opacity(0.09), lineWidth: 1)
+                                    )
                                 }
+                                .buttonStyle(.plain)
+                                .disabled(atMaxPanels)
+                                .opacity(atMaxPanels ? 0.45 : 1.0)
                             }
-                        } label: {
-                            Label("Add Panel", systemImage: "plus")
-                                .font(.system(size: 12, weight: .medium))
                         }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.small)
-                        .disabled(atMaxPanels)
-                        .fixedSize()
-
-                        if atMaxPanels {
-                            Text("Maximum of \(DashboardLayout.maxPanels) panels reached")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
                     }
-                    .padding(.top, 4)
                 }
             }
         }
+    }
+
+    // MARK: - Panel Overlay
+
+    @ViewBuilder
+    private func panelOverlay(
+        frame: PanelFrame,
+        canvasWidth: CGFloat,
+        scaleX: CGFloat,
+        scaleY: CGFloat
+    ) -> some View {
+        let isDragging = draggingKind == frame.kind
+        let isSelected = selectedKind == frame.kind
+        let isHovered = hoveredKind == frame.kind
+        let isResizingNeighbor = resizingDivider.map { div in
+            div == frames.firstIndex(where: { $0.kind == frame.kind }) ||
+            div + 1 == frames.firstIndex(where: { $0.kind == frame.kind })
+        } ?? false
+
+        let widthPx: CGFloat = isDragging && dragStartFrame != nil
+            ? CGFloat(dragStartFrame!.w) * scaleX
+            : CGFloat(frame.w) * scaleX
+        let heightPx = max(1, CGFloat(frame.h) * scaleY)
+        let clampedDragX: CGFloat = {
+            guard isDragging, let start = dragStartFrame else {
+                return CGFloat(frame.x) * scaleX
+            }
+            let rawX = CGFloat(start.x) * scaleX + dragTranslationX
+            return min(max(0, rawX), max(0, canvasWidth - widthPx))
+        }()
+        let posY = CGFloat(frame.y) * scaleY
+        let showChrome = !isDragging && !isResizingNeighbor && (isHovered || isSelected)
+        let canRemove = state.layout.slots.count > 1
+
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(isDragging ? SwiftUI.Color.accentColor.opacity(0.14) : SwiftUI.Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(
+                            (isDragging || isSelected)
+                                ? SwiftUI.Color.accentColor
+                                : (isHovered ? SwiftUI.Color.white.opacity(0.45) : SwiftUI.Color.clear),
+                            lineWidth: (isDragging || isSelected) ? 2 : 1
+                        )
+                )
+
+            if isResizingNeighbor {
+                VStack {
+                    Spacer()
+                    Text("\(frame.w)px")
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule(style: .continuous).fill(SwiftUI.Color.black.opacity(0.72)))
+                    Spacer()
+                }
+            } else if showChrome {
+                HStack(alignment: .top, spacing: 4) {
+                    Text("\(frame.kind.shortName) · \(frame.w)px")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? SwiftUI.Color.accentColor : SwiftUI.Color.black.opacity(0.68))
+                        )
+                        .allowsHitTesting(false)
+
+                    Spacer(minLength: 2)
+
+                    if canRemove {
+                        Button {
+                            removeSlot(kind: frame.kind)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 17, height: 17)
+                                .background(Circle().fill(SwiftUI.Color.black.opacity(0.72)))
+                                .overlay(Circle().strokeBorder(SwiftUI.Color.white.opacity(0.35), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove \(frame.kind.displayName)")
+                    }
+                }
+                .padding(4)
+            }
+        }
+        .frame(width: max(1, widthPx), height: heightPx)
+        .shadow(color: isDragging ? SwiftUI.Color.black.opacity(0.35) : .clear, radius: 6, y: 2)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredKind = frame.kind
+            } else if hoveredKind == frame.kind {
+                hoveredKind = nil
+            }
+        }
+        .onTapGesture {
+            selectedKind = isSelected ? nil : frame.kind
+        }
+        .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("previewCanvas"))
+                .onChanged { value in
+                    guard resizingDivider == nil else { return }
+                    if dragStartLayout == nil {
+                        dragStartLayout = state.layout
+                        dragStartFrame = frame
+                        draggingKind = frame.kind
+                        selectedKind = frame.kind
+                    }
+                    dragTranslationX = value.translation.width
+                    guard let startLayout = dragStartLayout,
+                          let startFrame = dragStartFrame else { return }
+
+                    let dragCenterX = (Double(startFrame.x) + Double(startFrame.w) / 2.0)
+                        + Double(value.translation.width / scaleX)
+                    if let targetIndex = startLayout.targetIndexForDrag(of: frame.kind, centerX: dragCenterX),
+                       let currentIndex = state.layout.slots.firstIndex(where: { $0.kind == frame.kind }),
+                       targetIndex != currentIndex {
+                        var slots = state.layout.slots
+                        let moved = slots.remove(at: currentIndex)
+                        slots.insert(moved, at: targetIndex)
+                        let updated = DashboardLayout(slots: slots, showMascots: state.layout.showMascots)
+                        state.layout = updated
+                        pushPreviewThrottled(updated)
+                    }
+                }
+                .onEnded { _ in
+                    guard draggingKind != nil else { return }
+                    draggingKind = nil
+                    dragStartLayout = nil
+                    dragStartFrame = nil
+                    dragTranslationX = 0
+                    state.applySettings()
+                    refreshImage()
+                }
+        )
+        .offset(x: clampedDragX, y: posY)
+        .animation(isDragging ? nil : .snappy(duration: 0.16), value: state.layout.slots)
+        .zIndex(isDragging ? 25 : (isHovered || isSelected ? 10 : 1))
+    }
+
+    // MARK: - Divider Handle
+
+    @ViewBuilder
+    private func dividerHandle(
+        index: Int,
+        canvasHeight: CGFloat,
+        scaleX: CGFloat
+    ) -> some View {
+        let left = frames[index]
+        let right = frames[index + 1]
+        let gapCenter = (CGFloat(left.x + left.w) + CGFloat(right.x)) / 2.0 * scaleX
+        let active = resizingDivider == index || hoveredDivider == index
+
+        ZStack {
+            // Guide line across full height while hovered or resizing
+            if active {
+                Rectangle()
+                    .fill(SwiftUI.Color.accentColor.opacity(resizingDivider == index ? 0.95 : 0.7))
+                    .frame(width: 2, height: max(1, canvasHeight - 8))
+            }
+
+            // Pill grabber
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(active ? SwiftUI.Color.accentColor : SwiftUI.Color.white.opacity(0.45))
+                .frame(width: active ? 4 : 3, height: active ? 36 : 26)
+                .shadow(color: SwiftUI.Color.black.opacity(0.4), radius: 2, y: 0.5)
+
+            CursorRectView(cursor: .resizeLeftRight)
+                .allowsHitTesting(false)
+        }
+        .frame(width: 14, height: canvasHeight)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredDivider = index
+            } else if hoveredDivider == index {
+                hoveredDivider = nil
+            }
+        }
+        .onTapGesture(count: 2) {
+            let baseline = frames.map(\.w)
+            state.layout = state.layout.equalized(dividerAt: index, baselineWidths: baseline)
+            state.applySettings()
+            refreshImage()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("previewCanvas"))
+                .onChanged { value in
+                    guard draggingKind == nil else { return }
+                    if resizeBaselineLayout == nil {
+                        resizeBaselineLayout = state.layout
+                        resizeBaselineWidths = frames.map(\.w)
+                        resizingDivider = index
+                    }
+                    guard let baselineLayout = resizeBaselineLayout else { return }
+                    let deltaPx = Int((value.translation.width / scaleX).rounded())
+                    let updated = baselineLayout.resized(
+                        dividerAt: index,
+                        deltaPixels: deltaPx,
+                        baselineWidths: resizeBaselineWidths
+                    )
+                    state.layout = updated
+                    pushPreviewThrottled(updated)
+                }
+                .onEnded { _ in
+                    guard resizingDivider != nil else { return }
+                    resizingDivider = nil
+                    resizeBaselineLayout = nil
+                    resizeBaselineWidths = []
+                    state.applySettings()
+                    refreshImage()
+                }
+        )
+        .offset(x: gapCenter - 7, y: 0)
+        .zIndex(30)
+    }
+
+    // MARK: - Selected Panel Strip
+
+    @ViewBuilder
+    private func selectedPanelStrip(
+        slot: PanelSlot,
+        index: Int,
+        count: Int,
+        pixelWidth: Int
+    ) -> some View {
+        let cannotRemove = count <= 1
+
+        HStack(spacing: 8) {
+            Circle()
+                .fill(swiftUIColor(for: slot.kind))
+                .frame(width: 8, height: 8)
+
+            Text(slot.kind.displayName)
+                .font(.system(size: 12, weight: .semibold))
+
+            Text("\(pixelWidth)px")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            if slot.customWeight != nil {
+                Text("Custom")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(SwiftUI.Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule(style: .continuous).fill(SwiftUI.Color.accentColor.opacity(0.12)))
+            }
+
+            Spacer()
+
+            HStack(spacing: 2) {
+                ForEach(PanelWidth.allCases) { width in
+                    let active = slot.customWeight == nil && slot.width == width
+                    Button {
+                        guard index < state.layout.slots.count else { return }
+                        state.layout.slots[index].width = width
+                        state.layout.slots[index].customWeight = nil
+                        state.applySettings()
+                        refreshImage()
+                    } label: {
+                        Text(width.label)
+                            .font(.system(size: 11, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? SwiftUI.Color.primary : SwiftUI.Color.secondary)
+                            .frame(width: 34, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(active ? SwiftUI.Color(nsColor: .controlBackgroundColor) : SwiftUI.Color.clear)
+                                    .shadow(color: active ? SwiftUI.Color.black.opacity(0.08) : .clear, radius: 1, y: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(SwiftUI.Color.primary.opacity(0.06))
+            )
+
+            HStack(spacing: 2) {
+                Button {
+                    moveSlot(from: index, to: index - 1)
+                } label: {
+                    Image(systemName: "arrow.left")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .disabled(index == 0)
+
+                Button {
+                    moveSlot(from: index, to: index + 1)
+                } label: {
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .disabled(index == count - 1)
+            }
+
+            Button {
+                removeSlot(kind: slot.kind)
+            } label: {
+                Text("Remove")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(cannotRemove)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(SwiftUI.Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(SwiftUI.Color.accentColor.opacity(0.18), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Actions
+
+    private func refreshImage() {
+        liveImage = state.currentFrame()
+    }
+
+    private func pushPreviewThrottled(_ layout: DashboardLayout) {
+        let now = Date()
+        guard now.timeIntervalSince(lastPreviewPush) >= 0.08 else { return }
+        lastPreviewPush = now
+        state.previewLayout(layout)
+        liveImage = state.currentFrame()
     }
 
     private func moveSlot(from source: Int, to destination: Int) {
@@ -483,16 +975,17 @@ private struct LayoutSettingsPane: View {
         else { return }
         state.layout.slots.swapAt(source, destination)
         state.applySettings()
+        refreshImage()
     }
 
-    private func removeSlot(at index: Int) {
+    private func removeSlot(kind: PanelKind) {
         guard state.layout.slots.count > 1,
-              state.layout.slots.indices.contains(index)
+              let index = state.layout.slots.firstIndex(where: { $0.kind == kind })
         else { return }
-        let removedKind = state.layout.slots[index].kind
         state.layout.slots.remove(at: index)
-        if selectedKind == removedKind { selectedKind = nil }
+        if selectedKind == kind { selectedKind = nil }
         state.applySettings()
+        refreshImage()
     }
 
     private func addSlot(_ kind: PanelKind) {
@@ -502,102 +995,74 @@ private struct LayoutSettingsPane: View {
         state.layout.slots.append(PanelSlot(kind: kind, width: kind.defaultWidth))
         selectedKind = kind
         state.applySettings()
+        refreshImage()
     }
 }
 
-private struct LivePreviewCard: View {
-    let state: AppState
-    let frames: [PanelFrame]
-    @Binding var selectedKind: PanelKind?
-    @State private var liveImage: CGImage?
+private struct CursorRectView: NSViewRepresentable {
+    let cursor: NSCursor
 
-    private var refreshKey: String {
-        "\(state.layout.summary)-\(state.brightness)-\(state.rotateDisplay)-\(state.jpegQuality)"
+    func makeNSView(context: Context) -> PassthroughCursorView {
+        let view = PassthroughCursorView()
+        view.cursor = cursor
+        return view
     }
 
-    var body: some View {
-        SettingsCard("Live Preview (1920 × 480)") {
-            Button {
-                liveImage = state.currentFrame()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+    func updateNSView(_ nsView: PassthroughCursorView, context: Context) {
+        nsView.cursor = cursor
+        nsView.window?.invalidateCursorRects(for: nsView)
+    }
+
+    final class PassthroughCursorView: NSView {
+        var cursor: NSCursor = .resizeLeftRight
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: cursor)
+        }
+    }
+}
+
+private struct FlowRow: SwiftUI.Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
             }
-            .buttonStyle(.borderless)
-            .help("Refresh preview")
-        } content: {
-            GeometryReader { geo in
-                let scaleX = geo.size.width / CGFloat(Layout.width)
-                let scaleY = geo.size.height / CGFloat(Layout.height)
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : x, height: y + rowHeight)
+    }
 
-                ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(SwiftUI.Color(red: 10/255, green: 12/255, blue: 20/255))
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
 
-                    if let image = liveImage {
-                        Image(decorative: image, scale: 1.0)
-                            .resizable()
-                            .interpolation(.high)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    } else {
-                        LayoutPreviewFallback(frames: frames)
-                    }
-
-                    // Clickable panel overlays matching exact pixel geometry
-                    ForEach(frames, id: \.kind) { frame in
-                        let isSelected = selectedKind == frame.kind
-                        Button {
-                            selectedKind = isSelected ? nil : frame.kind
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(SwiftUI.Color.clear)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .strokeBorder(
-                                                isSelected ? SwiftUI.Color.accentColor : SwiftUI.Color.clear,
-                                                lineWidth: 2
-                                            )
-                                    )
-
-                                if isSelected {
-                                    Text("\(frame.w)px")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            Capsule(style: .continuous)
-                                                .fill(SwiftUI.Color.accentColor)
-                                        )
-                                        .padding(4)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .frame(width: max(1, CGFloat(frame.w) * scaleX),
-                               height: max(1, CGFloat(frame.h) * scaleY))
-                        .offset(x: CGFloat(frame.x) * scaleX,
-                                y: CGFloat(frame.y) * scaleY)
-                    }
-                }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(SwiftUI.Color.primary.opacity(0.18), lineWidth: 1)
-                )
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
             }
-            .aspectRatio(4.0, contentMode: .fit)
-            .task(id: refreshKey) {
-                liveImage = state.currentFrame()
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard !Task.isCancelled else { break }
-                    liveImage = state.currentFrame()
-                }
-            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
         }
     }
 }
@@ -638,104 +1103,6 @@ private struct LayoutPreviewFallback: View {
                 }
             }
         }
-    }
-}
-
-private struct PanelSlotRow: View {
-    let slot: PanelSlot
-    let index: Int
-    let count: Int
-    let pixelWidth: Int
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onWidthChange: (PanelWidth) -> Void
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onRemove: () -> Void
-
-    private var cannotRemove: Bool { count <= 1 }
-
-    var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
-                .frame(width: 14)
-
-            Circle()
-                .fill(swiftUIColor(for: slot.kind))
-                .frame(width: 9, height: 9)
-
-            Text(slot.kind.displayName)
-                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-
-            Text("\(pixelWidth)px")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .monospacedDigit()
-
-            Spacer()
-
-            // Inline segmented width selector (1× | 1.5× | 2×)
-            HStack(spacing: 2) {
-                ForEach(PanelWidth.allCases) { width in
-                    let active = slot.width == width
-                    Button {
-                        onWidthChange(width)
-                    } label: {
-                        Text(width.label)
-                            .font(.system(size: 11, weight: active ? .semibold : .regular))
-                            .foregroundStyle(active ? SwiftUI.Color.primary : SwiftUI.Color.secondary)
-                            .frame(width: 34, height: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(active ? SwiftUI.Color(nsColor: .controlBackgroundColor) : SwiftUI.Color.clear)
-                                    .shadow(color: active ? SwiftUI.Color.black.opacity(0.08) : .clear, radius: 1, y: 0.5)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(SwiftUI.Color.primary.opacity(0.06))
-            )
-
-            HStack(spacing: 2) {
-                Button(action: onMoveUp) {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 18, height: 20)
-                }
-                .buttonStyle(.borderless)
-                .disabled(index == 0)
-
-                Button(action: onMoveDown) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 18, height: 20)
-                }
-                .buttonStyle(.borderless)
-                .disabled(index == count - 1)
-            }
-
-            Button(action: onRemove) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(cannotRemove ? SwiftUI.Color.secondary.opacity(0.35) : SwiftUI.Color.secondary)
-            }
-            .buttonStyle(.borderless)
-            .disabled(cannotRemove)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? SwiftUI.Color.accentColor.opacity(0.10) : SwiftUI.Color.primary.opacity(0.025))
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
     }
 }
 

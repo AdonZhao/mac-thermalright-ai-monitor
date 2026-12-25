@@ -121,8 +121,22 @@ enum PanelWidth: Int, CaseIterable, Codable, Identifiable, Sendable {
 struct PanelSlot: Equatable, Hashable, Codable, Identifiable, Sendable {
     var kind: PanelKind
     var width: PanelWidth
+    var customWeight: Double?
+
+    init(kind: PanelKind, width: PanelWidth, customWeight: Double? = nil) {
+        self.kind = kind
+        self.width = width
+        self.customWeight = customWeight
+    }
 
     var id: PanelKind { kind }
+
+    var effectiveWeight: Double {
+        if let cw = customWeight, cw.isFinite, cw > 0 {
+            return cw
+        }
+        return Double(width.weight)
+    }
 }
 
 struct PanelFrame: Equatable, Hashable, Sendable {
@@ -204,8 +218,26 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         Set(slots.compactMap { $0.kind.agentKind })
     }
 
+    var hasCustomWeights: Bool {
+        slots.contains { $0.customWeight != nil }
+    }
+
+    func resettingCustomWidths() -> DashboardLayout {
+        var copy = self
+        copy.slots = slots.map { PanelSlot(kind: $0.kind, width: $0.width, customWeight: nil) }
+        return copy
+    }
+
     var summary: String {
-        let panels = slots.map { "\($0.kind.rawValue)(\($0.width.label))" }.joined(separator: "|")
+        let panels = slots.map { slot in
+            let wLabel: String
+            if let cw = slot.customWeight, cw.isFinite, cw > 0 {
+                wLabel = String(format: "%.2f", cw)
+            } else {
+                wLabel = slot.width.label
+            }
+            return "\(slot.kind.rawValue)(\(wLabel))"
+        }.joined(separator: "|")
         return "[\(panels)] mascots=\(showMascots)"
     }
 
@@ -248,12 +280,12 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         while true {
             let unlocked = (0..<n).filter { locked[$0] == nil }
             guard !unlocked.isEmpty else { break }
-            let weightSum = Double(unlocked.reduce(0) { $0 + active[$1].width.weight })
+            let weightSum = unlocked.reduce(0.0) { $0 + active[$1].effectiveWeight }
             guard weightSum > 0 else { break }
 
             var newlyLocked = false
             for idx in unlocked {
-                let share = Double(remaining) * Double(active[idx].width.weight) / weightSum
+                let share = Double(remaining) * active[idx].effectiveWeight / weightSum
                 let minW = active[idx].kind.minPixelWidth
                 if share < Double(minW) {
                     locked[idx] = minW
@@ -277,11 +309,11 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         }
 
         if !unlockedIndices.isEmpty {
-            let weightSum = Double(unlockedIndices.reduce(0) { $0 + active[$1].width.weight })
+            let weightSum = unlockedIndices.reduce(0.0) { $0 + active[$1].effectiveWeight }
             var fractional: [(idx: Int, rem: Double)] = []
             var used = 0
             for idx in unlockedIndices {
-                let exact = Double(max(0, remaining)) * Double(active[idx].width.weight) / weightSum
+                let exact = Double(max(0, remaining)) * active[idx].effectiveWeight / weightSum
                 let w = Int(floor(exact))
                 widths[idx] = w
                 used += w
@@ -312,6 +344,91 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         return frames
     }
 
+    /// Resizes the pair of panels flanking `dividerAt` (`index` and `index + 1`)
+    /// relative to `baselineWidths`, keeping all other panels stationary and
+    /// honouring each panel's `minPixelWidth`. Normalizes `customWeight` onto the
+    /// `PanelWidth` scale so newly added panels blend proportionally.
+    func resized(
+        dividerAt index: Int,
+        deltaPixels: Int,
+        baselineWidths: [Int]
+    ) -> DashboardLayout {
+        let active = validated().slots
+        guard index >= 0, index + 1 < active.count, baselineWidths.count == active.count else {
+            return self
+        }
+
+        var newWidths = baselineWidths
+        let minDelta = active[index].kind.minPixelWidth - baselineWidths[index]
+        let maxDelta = baselineWidths[index + 1] - active[index + 1].kind.minPixelWidth
+        let clamped: Int
+        if minDelta <= maxDelta {
+            clamped = max(minDelta, min(maxDelta, deltaPixels))
+        } else {
+            clamped = 0
+        }
+        newWidths[index] += clamped
+        newWidths[index + 1] -= clamped
+
+        let totalPx = Double(newWidths.reduce(0, +))
+        let baseSum = Double(active.reduce(0) { $0 + $1.width.weight })
+        let scale = totalPx > 0 ? baseSum / totalPx : 1.0
+
+        var updatedSlots = active
+        for i in 0..<updatedSlots.count {
+            updatedSlots[i].customWeight = Double(newWidths[i]) * scale
+        }
+        return DashboardLayout(slots: updatedSlots, showMascots: showMascots)
+    }
+
+    /// Equalizes the two panels flanking `dividerAt` (used on divider double-click).
+    func equalized(
+        dividerAt index: Int,
+        baselineWidths: [Int]
+    ) -> DashboardLayout {
+        let active = validated().slots
+        guard index >= 0, index + 1 < active.count, baselineWidths.count == active.count else {
+            return self
+        }
+        let deltaPixels = (baselineWidths[index + 1] - baselineWidths[index]) / 2
+        return resized(dividerAt: index, deltaPixels: deltaPixels, baselineWidths: baselineWidths)
+    }
+
+    /// Picks the insertion slot index for `kind` whose resolved horizontal center
+    /// is closest to `dragCenterX`. Evaluates against the fixed baseline slot list
+    /// so unequal-width panels stay monotonic and never oscillate during a drag.
+    func targetIndexForDrag(
+        of kind: PanelKind,
+        centerX dragCenterX: Double,
+        totalWidth: Int = Layout.width,
+        totalHeight: Int = Layout.height,
+        margin: Int = Layout.margin,
+        gap: Int = Layout.gap
+    ) -> Int? {
+        let active = validated().slots
+        guard let draggedSlot = active.first(where: { $0.kind == kind }) else { return nil }
+        let others = active.filter { $0.kind != kind }
+        guard !others.isEmpty else { return 0 }
+
+        var bestIndex = 0
+        var bestDistance = Double.greatestFiniteMagnitude
+        for candidate in 0...others.count {
+            var candidateSlots = others
+            candidateSlots.insert(draggedSlot, at: candidate)
+            let candidateFrames = DashboardLayout(slots: candidateSlots, showMascots: showMascots)
+                .resolveFrames(totalWidth: totalWidth, totalHeight: totalHeight,
+                               margin: margin, gap: gap)
+            guard let placed = candidateFrames.first(where: { $0.kind == kind }) else { continue }
+            let placedCenter = Double(placed.x) + Double(placed.w) / 2.0
+            let distance = abs(placedCenter - dragCenterX)
+            if distance < bestDistance {
+                bestDistance = distance
+                bestIndex = candidate
+            }
+        }
+        return bestIndex
+    }
+
     // MARK: - Tolerant JSON decoding
 
     /// Decodes a persisted layout JSON payload, silently dropping unknown
@@ -321,6 +438,7 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         struct RawSlot: Decodable {
             let kind: String
             let width: Int
+            let customWeight: Double?
         }
         struct RawLayout: Decodable {
             let slots: [RawSlot]
@@ -332,7 +450,13 @@ struct DashboardLayout: Equatable, Hashable, Codable, Sendable {
         let parsedSlots: [PanelSlot] = raw.slots.compactMap { entry in
             guard let kind = PanelKind(rawValue: entry.kind) else { return nil }
             let width = PanelWidth(rawValue: entry.width) ?? PanelWidth.nearest(to: entry.width)
-            return PanelSlot(kind: kind, width: width)
+            let customWeight: Double?
+            if let cw = entry.customWeight, cw.isFinite, cw > 0 {
+                customWeight = cw
+            } else {
+                customWeight = nil
+            }
+            return PanelSlot(kind: kind, width: width, customWeight: customWeight)
         }
         return DashboardLayout(slots: parsedSlots,
                                showMascots: raw.showMascots ?? true).validated()

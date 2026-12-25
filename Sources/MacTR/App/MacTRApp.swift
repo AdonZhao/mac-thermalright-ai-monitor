@@ -355,11 +355,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        // Preview window (manual reopen after closing it)
-        let previewItem = NSMenuItem(title: "Preview Window", action: #selector(showPreviewManually), keyEquivalent: "p")
-        previewItem.target = self
-        menu.addItem(previewItem)
-
         menu.addItem(.separator())
 
         // About
@@ -456,10 +451,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
             cgImage: image, size: NSSize(width: Layout.width, height: Layout.height))
     }
 
-    @objc private func showPreviewManually() {
-        showPreview(); previewShown = true
-    }
-
     // User closed the preview or settings window.
     // - Preview: stop rendering to it; previewShown stays true so we don't immediately
     //   reopen it until the next display-target transition.
@@ -512,7 +503,6 @@ final class StatusBarController: NSObject, NSApplicationDelegate, NSMenuDelegate
         window.title = "MacTR Settings"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
         window.contentViewController = controller
         window.setContentSize(controller.view.fittingSize)
         window.delegate = self

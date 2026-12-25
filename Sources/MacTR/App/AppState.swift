@@ -129,6 +129,12 @@ final class AppState {
         engine?.updateSettings(set: currentSet, settings: displaySettings)
     }
 
+    /// Push an in-flight layout drag/resize update without persisting or logging.
+    func previewLayout(_ layout: DashboardLayout) {
+        self.layout = layout
+        engine?.previewLayout(layout)
+    }
+
     /// Latest rendered frame for the on-Mac preview window
     func currentFrame() -> CGImage? {
         engine?.currentFrame()

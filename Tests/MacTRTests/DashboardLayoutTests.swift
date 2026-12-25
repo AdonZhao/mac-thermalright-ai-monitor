@@ -134,3 +134,85 @@ func disabledAgentIsNotScanned() throws {
     #expect(snapshot.claude == .empty)
     #expect(snapshot.codex.available == false)
 }
+
+@Test("resized adjusts only flanking panels, clamps at minPixelWidth, and keeps span invariants")
+func resizedDividerInvariants() {
+    let base = LayoutPreset.defaultDual.layout
+    let baseFrames = base.resolveFrames()
+    let baseWidths = baseFrames.map(\.w)
+
+    // Resize divider 0 (+120px to CPU, -120px from Claude)
+    let widened = base.resized(dividerAt: 0, deltaPixels: 120, baselineWidths: baseWidths)
+    let widenedFrames = widened.resolveFrames()
+    #expect(widened.hasCustomWeights)
+    #expect(abs(widenedFrames[0].w - (baseWidths[0] + 120)) <= 1)
+    #expect(abs(widenedFrames[1].w - (baseWidths[1] - 120)) <= 1)
+    #expect(abs(widenedFrames[2].w - baseWidths[2]) <= 1)
+    #expect(abs(widenedFrames[3].w - baseWidths[3]) <= 1)
+    #expect(widenedFrames.first?.x == Layout.margin)
+    let last = widenedFrames.last!
+    #expect(last.x + last.w == Layout.width - Layout.margin)
+
+    // Extreme negative drag clamps left panel at minPixelWidth
+    let clampedLeft = base.resized(dividerAt: 0, deltaPixels: -999, baselineWidths: baseWidths)
+    let clampedLeftFrames = clampedLeft.resolveFrames()
+    #expect(clampedLeftFrames[0].w >= clampedLeftFrames[0].kind.minPixelWidth)
+    #expect(clampedLeftFrames[0].w <= clampedLeftFrames[0].kind.minPixelWidth + 1)
+
+    // Extreme positive drag clamps right panel at minPixelWidth
+    let clampedRight = base.resized(dividerAt: 0, deltaPixels: 999, baselineWidths: baseWidths)
+    let clampedRightFrames = clampedRight.resolveFrames()
+    #expect(clampedRightFrames[1].w >= clampedRightFrames[1].kind.minPixelWidth)
+    #expect(clampedRightFrames[1].w <= clampedRightFrames[1].kind.minPixelWidth + 1)
+
+    // Equalize divider 0
+    let eq = base.equalized(dividerAt: 0, baselineWidths: baseWidths)
+    let eqFrames = eq.resolveFrames()
+    #expect(abs(eqFrames[0].w - eqFrames[1].w) <= 2)
+}
+
+@Test("customWeight persists through Preferences while legacy JSON without it still loads")
+func customWeightPersistenceAndLegacyCompat() throws {
+    try withThrowawayStore { store in
+        let prefs = Preferences(store: store)
+        let base = LayoutPreset.defaultDual.layout
+        let resized = base.resized(dividerAt: 1, deltaPixels: 150, baselineWidths: base.resolveFrames().map(\.w))
+        var settings = DisplaySettings.default
+        settings.layout = resized
+        prefs.save(settings)
+
+        let loaded = prefs.load().layout
+        #expect(loaded.hasCustomWeights)
+        for i in 0..<resized.slots.count {
+            #expect(abs((loaded.slots[i].customWeight ?? 0) - (resized.slots[i].customWeight ?? -1)) < 1e-9)
+        }
+
+        // resettingCustomWidths clears every customWeight back to nil
+        let reset = loaded.resettingCustomWidths()
+        #expect(!reset.hasCustomWeights)
+        #expect(reset.slots.allSatisfy { $0.customWeight == nil })
+
+        // Legacy JSON without customWeight loads cleanly with nil customWeight
+        let legacyJSON = #"{"slots":[{"kind":"cpu","width":2},{"kind":"codex","width":4}],"showMascots":true}"#
+        store.set(Data(legacyJSON.utf8), forKey: Preferences.Key.layout)
+        let legacyLoaded = prefs.load().layout
+        #expect(!legacyLoaded.hasCustomWeights)
+        #expect(legacyLoaded.slots.map(\.kind) == [.cpu, .codex])
+    }
+}
+
+@Test("targetIndexForDrag is monotonic across unequal-width panels")
+func targetIndexForDragMonotonic() {
+    let layout = LayoutPreset.codexWide.layout // [cpu(compact), codex(hero), memory(compact)]
+    var previous = 0
+    for x in stride(from: Layout.margin, through: Layout.width - Layout.margin, by: 20) {
+        let idx = layout.targetIndexForDrag(of: .cpu, centerX: Double(x))
+        #expect(idx != nil)
+        if let idx {
+            #expect(idx >= previous, "targetIndex went backwards at x=\(x): \(idx) < \(previous)")
+            previous = idx
+        }
+    }
+    #expect(layout.targetIndexForDrag(of: .cpu, centerX: Double(Layout.margin)) == 0)
+    #expect(layout.targetIndexForDrag(of: .cpu, centerX: Double(Layout.width - Layout.margin)) == 2)
+}

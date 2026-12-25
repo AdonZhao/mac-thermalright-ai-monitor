@@ -173,6 +173,12 @@ final class DisplayEngine: @unchecked Sendable {
         monitorRenderer.updateLayout(settings.layout)
     }
 
+    /// Push an in-flight layout edit to the renderer without logging or persisting.
+    func previewLayout(_ layout: DashboardLayout) {
+        shared.withLock { $0.settings.layout = layout }
+        monitorRenderer.updateLayout(layout)
+    }
+
     // MARK: - Private (all on usbQueue)
 
     private func connectAndRun() {
